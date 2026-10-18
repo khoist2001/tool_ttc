@@ -1,0 +1,10 @@
+# ==============================================================================
+# FILE MẪU CHỨA DANH SÁCH PROXY (proxy.txt)
+# Mỗi dòng 1 Proxy, hỗ trợ các định dạng:
+# 1. IP:PORT
+# 2. IP:PORT:USER:PASS
+# 3. http://USER:PASS@IP:PORT
+# 4. socks5://USER:PASS@IP:PORT
+# ==============================================================================
+# 103.152.112.50:8080
+# 45.118.144.12:8080:username:password123

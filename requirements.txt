@@ -1,0 +1,2 @@
+# Thư viện phụ thuộc cho Tool Tương Tác Chéo Facebook v2
+requests>=2.31.0

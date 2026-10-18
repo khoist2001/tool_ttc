@@ -1,0 +1,7 @@
+# ==============================================================================
+# FILE MẪU CHỨA COOKIE FACEBOOK (cookie_fb.txt)
+# Mỗi dòng tương ứng với 1 Cookie Facebook của 1 tài khoản
+# Đảm bảo Cookie phải có chứa c_user và xs
+# ==============================================================================
+# sb=xxxx; datr=xxxx; c_user=1000123456789; xs=2%3Axxxx%3A2%3A123456;
+# sb=yyyy; datr=yyyy; c_user=1000987654321; xs=3%3Ayyyy%3A2%3A654321;
