@@ -14,8 +14,21 @@ import base64
 import uuid
 import random
 import html
+import threading
+import atexit
 from datetime import datetime
 import requests
+
+if os.name == 'nt':
+    import msvcrt
+else:
+    msvcrt = None
+    try:
+        import select
+        import termios
+        import tty
+    except Exception:
+        select = termios = tty = None
 
 # Bật ANSI Color trên Windows
 if os.name == 'nt':
@@ -46,6 +59,17 @@ RESET = Colors.RESET
 BOLD = Colors.BOLD
 
 thanhngang = f"{THANH}------------------------------------------------------------{RESET}"
+table_line = f"{THANH}{'─' * 106}{RESET}"
+SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+def _restore_cursor():
+    try:
+        sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+atexit.register(_restore_cursor)
 
 def clear_screen():
     os.system('cls' if os.name == 'nt' else 'clear')
@@ -67,11 +91,169 @@ def banner():
   {VANG}[*] Phiên bản:   {THANH}Python {sys.version.split()[0]} Full Compatibility{RESET}
 {thanhngang}""")
 
-def Delay(seconds):
-    for i in range(seconds, -1, -1):
-        print(f"\r{TIM}[Delay]{RESET} {VANG}Chờ lượt tiếp theo sau: {DO}{i} {VANG}giây...{RESET}   ", end="", flush=True)
-        time.sleep(1)
-    print("\r" + " " * 60 + "\r", end="", flush=True)
+def _map_hotkey(ch):
+    if not ch:
+        return None
+    c = ch.lower()
+    if c == 'm':
+        return 'switch_jobs'
+    if c == 'p':
+        return 'menu'
+    if c == 'q':
+        return 'quit'
+    return None
+
+def poll_hotkey():
+    """Kiểm tra phím nóng không chặn (non-blocking): M=Đổi NV, P=Menu, Q=Thoát."""
+    if os.name == 'nt' and msvcrt is not None:
+        action = None
+        while msvcrt.kbhit():
+            ch = msvcrt.getwch()
+            if ch in ('\x00', '\xe0'):
+                # Bỏ qua mã phím đặc biệt (mũi tên, F1-F12...)
+                if msvcrt.kbhit():
+                    msvcrt.getwch()
+                continue
+            mapped = _map_hotkey(ch)
+            if mapped:
+                action = mapped
+        return action
+    return None
+
+def _hotkey_badge(action):
+    if action == 'switch_jobs':
+        return f" {VANG}[Sẽ đổi NV]{RESET}"
+    if action == 'menu':
+        return f" {VANG}[Sẽ mở Menu]{RESET}"
+    if action == 'quit':
+        return f" {DO}[Sẽ thoát]{RESET}"
+    return ""
+
+class LiveSpinner:
+    """Trạng thái động xoay mượt trên 1 dòng khi gửi request (dùng ANSI \\033[2K chống giật/xuống dòng)."""
+    def __init__(self, text, track_hotkey=True, clear_on_exit=True):
+        self.text = text
+        self.track_hotkey = track_hotkey
+        self.clear_on_exit = clear_on_exit
+        self._stop_event = threading.Event()
+        self._thread = None
+        self.pending_action = None
+
+    def update(self, new_text):
+        self.text = new_text
+
+    def _run(self):
+        idx = 0
+        sys.stdout.write("\033[?25l")
+        sys.stdout.flush()
+        while not self._stop_event.is_set():
+            if self.track_hotkey and os.name == 'nt':
+                act = poll_hotkey()
+                if act:
+                    self.pending_action = act
+            frame = SPINNER_FRAMES[idx % len(SPINNER_FRAMES)]
+            idx += 1
+            badge = _hotkey_badge(self.pending_action)
+            sys.stdout.write(f"\r\033[2K{THANH}{frame}{RESET} {TRANG}{self.text}{RESET}{badge}")
+            sys.stdout.flush()
+            self._stop_event.wait(0.08)
+
+    def __enter__(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
+        if self.clear_on_exit or exc_type is not None:
+            sys.stdout.write("\r\033[2K\033[?25h")
+        else:
+            sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+
+def Delay(seconds, label="Chờ lượt tiếp theo", allow_interrupt=True, clear_on_done=True):
+    """Thanh tiến trình đếm ngược mượt ~12.5 FPS, dùng ANSI \\033[2K chống giật, hỗ trợ phím nóng tức thì."""
+    if seconds <= 0:
+        return poll_hotkey()
+
+    action = None
+    total = float(seconds)
+    start_time = time.monotonic()
+    end_time = start_time + total
+    posix_fd = None
+    old_settings = None
+    bar_width = 16
+
+    if os.name != 'nt' and select is not None and termios is not None and tty is not None:
+        try:
+            if sys.stdin.isatty():
+                posix_fd = sys.stdin.fileno()
+                old_settings = termios.tcgetattr(posix_fd)
+                tty.setcbreak(posix_fd)
+        except Exception:
+            posix_fd = None
+            old_settings = None
+
+    frame_idx = 0
+    sys.stdout.write("\033[?25l")
+    sys.stdout.flush()
+    try:
+        while True:
+            now = time.monotonic()
+            rem_float = end_time - now
+            if rem_float <= 0:
+                break
+
+            progress = min(1.0, max(0.0, (now - start_time) / total))
+            filled = int(progress * bar_width)
+            bar = f"{LUC}{'━' * filled}{TIM}{'─' * (bar_width - filled)}{RESET}"
+            frame = SPINNER_FRAMES[frame_idx % len(SPINNER_FRAMES)]
+            frame_idx += 1
+
+            if allow_interrupt:
+                hint = f"{TRANG}| {THANH}[M]{TRANG} Đổi NV {THANH}[P]{TRANG} Menu {THANH}[Q]{TRANG} Thoát{RESET}"
+            else:
+                hint = _hotkey_badge(action) or f"{TRANG}| {TIM}Đang chờ nhận xu...{RESET}"
+
+            sys.stdout.write(
+                f"\r\033[2K{THANH}{frame}{RESET} {VANG}{label} {TRANG}[{bar}{TRANG}] {DO}{rem_float:4.1f}s {hint}"
+            )
+            sys.stdout.flush()
+
+            step = min(0.08, max(0.01, rem_float))
+            if os.name == 'nt':
+                hk = poll_hotkey()
+                if hk:
+                    action = hk
+                    if allow_interrupt:
+                        break
+                time.sleep(step)
+            elif posix_fd is not None:
+                rlist, _, _ = select.select([sys.stdin], [], [], step)
+                if rlist:
+                    ch = sys.stdin.read(1)
+                    hk = _map_hotkey(ch)
+                    if hk:
+                        action = hk
+                        if allow_interrupt:
+                            break
+            else:
+                time.sleep(step)
+    finally:
+        if posix_fd is not None and old_settings is not None:
+            try:
+                termios.tcsetattr(posix_fd, termios.TCSADRAIN, old_settings)
+            except Exception:
+                pass
+        if clear_on_done or action is not None:
+            sys.stdout.write("\r\033[2K\033[?25h")
+        else:
+            sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+
+    return action
 
 # ==================== PROXY HANDLING ====================
 def format_proxy(proxy_str):
@@ -174,6 +356,8 @@ class Facebook:
         self.jazoest = ""
         self.lsd = ""
         self.is_live = False
+        self.last_error = ""
+        self._group_join_doc_id = "29431309663147825"
         self._get_tokens()
 
     def _extract_user_id(self):
@@ -642,41 +826,148 @@ class Facebook:
                 pass
         return False
 
-    def group(self, group_id):
-        clean_gid = str(group_id).split('_')[-1] if '_' in str(group_id) else str(group_id)
-        
-        # Cách 1: Mobile endpoint group join với Mobile User-Agent (POST kèm xác nhận)
+    def _resolve_group_id(self, group_id):
+        clean_gid = str(group_id).strip().rstrip('/')
+        if '/' in clean_gid:
+            m = re.search(r'/groups/([^/?#]+)', clean_gid)
+            if m:
+                clean_gid = m.group(1)
+        if '_' in clean_gid:
+            clean_gid = clean_gid.split('_')[-1]
+        if clean_gid.isdigit():
+            return clean_gid
         try:
-            m_headers = {
-                'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'accept-language': 'vi-VN,vi;q=0.9',
-                'cookie': self.cookie,
-                'user-agent': 'Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-                'origin': 'https://m.facebook.com',
-                'referer': f'https://m.facebook.com/groups/{clean_gid}/',
-            }
-            url = f"https://m.facebook.com/a/group/join/?group_id={clean_gid}"
-            data = {
-                "fb_dtsg": self.fb_dtsg,
-                "jazoest": self.jazoest,
-                "group_id": clean_gid,
-                "confirm": "1",
-            }
-            res = self.session.post(url, data=data, headers=m_headers, timeout=15)
-            if res.status_code == 200 and "checkpoint" not in res.url:
-                if any(k in res.text for k in ['Đang chờ', 'pending', 'Thành viên', 'Member', 'joined', 'Đã gửi yêu cầu']):
-                    return True
-                if "error" not in res.url.lower():
-                    return True
+            res = self.session.get(f"https://www.facebook.com/groups/{clean_gid}/", headers=self.headers, timeout=15)
+            m = re.search(r'"groupID"\s*:\s*"(\d+)"', res.text)
+            if m:
+                return m.group(1)
         except Exception:
             pass
+        return clean_gid
 
-        # Cách 2: GET join
+    def _refresh_group_join_doc_id(self, group_id):
+        """Tự động cập nhật doc_id mới nhất của GroupCometJoinForumMutation nếu Facebook đổi phiên bản."""
         try:
-            url_get = f"https://m.facebook.com/a/group/join/?group_id={clean_gid}&fb_dtsg={self.fb_dtsg}&jazoest={self.jazoest}&confirm=1"
-            res_get = self.session.get(url_get, headers=m_headers, timeout=15)
-            if res_get.status_code == 200 and "checkpoint" not in res_get.url:
+            res = self.session.get(f"https://www.facebook.com/groups/{group_id}/", headers=self.headers, timeout=15)
+            m = re.search(r'"rds":\{"m":\[[^\]]*"GroupCometJoinForumMutation"[^\]]*\],"r":\[([^\]]+)\]', res.text)
+            keys = re.findall(r'"([^"]+)"', m.group(1)) if m else []
+            for k in keys:
+                um = re.search(r'"' + re.escape(k) + r'":\{"type":"js","src":"([^"]+)"', res.text)
+                if not um:
+                    continue
+                js_url = um.group(1).replace('\\/', '/')
+                jr = self.session.get(js_url, timeout=10)
+                dm = re.search(r'GroupCometJoinForumMutation_facebookRelayOperation[^;]*?exports="(\d+)"', jr.text)
+                if dm:
+                    self._group_join_doc_id = dm.group(1)
+                    return self._group_join_doc_id
+        except Exception:
+            pass
+        return None
+
+    def _send_group_join(self, gid, doc_id):
+        variables = {
+            "feedType": "DISCUSSION",
+            "groupID": gid,
+            "input": {
+                "action_source": "GROUP_MALL",
+                "group_id": gid,
+                "group_share_tracking_params": {
+                    "app_id": "2220391788200892",
+                    "expgroup_id": None,
+                    "medium": None,
+                    "source": None
+                },
+                "actor_id": self.user_id,
+                "client_mutation_id": str(uuid.uuid4())
+            },
+            "inviteShortLinkKey": None,
+            "isChainingRecommendationUnit": False,
+            "renderLocation": "group_mall",
+            "scale": 1,
+            "source": "GROUP_MALL",
+            "__relay_internal__pv__groups_comet_use_glvrelayprovider": True,
+            "__relay_internal__pv__GroupsCometGYSJUnifiedUnitCardImageHeightrelayprovider": 132,
+            "__relay_internal__pv__GroupsCometGroupChatLazyLoadLastMessageSnippetrelayprovider": False
+        }
+        payload = {
+            "av": self.user_id,
+            "__user": self.user_id,
+            "__a": "1",
+            "fb_dtsg": self.fb_dtsg,
+            "jazoest": self.jazoest,
+            "lsd": self.lsd,
+            "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": "GroupCometJoinForumMutation",
+            "variables": json.dumps(variables),
+            "server_timestamps": "true",
+            "doc_id": doc_id,
+        }
+        headers = self.headers.copy()
+        headers.update({
+            "content-type": "application/x-www-form-urlencoded",
+            "x-fb-friendly-name": "GroupCometJoinForumMutation",
+            "x-fb-lsd": self.lsd,
+            "origin": "https://www.facebook.com",
+            "referer": f"https://www.facebook.com/groups/{gid}/",
+        })
+        res = self.session.post("https://www.facebook.com/api/graphql/", data=payload, headers=headers, timeout=15)
+        if res.status_code != 200:
+            return None
+
+        text = res.text or ""
+        # Kiểm tra chính xác trạng thái tham gia từ phản hồi GraphQL (tránh báo thành công giả)
+        join_states = re.findall(r'"viewer_(?:forum_)?join_state"\s*:\s*"([^"]+)"', text)
+        if any(st in ("MEMBER", "CAN_CANCEL", "REQUESTED") for st in join_states):
+            return True
+        if join_states and all(st in ("CAN_JOIN", "CANNOT_JOIN") for st in join_states):
+            return False
+
+        # Kiểm tra JSON dòng đầu nếu không có field viewer_join_state
+        try:
+            first_line = text.lstrip("for (;;);").splitlines()[0]
+            r_json = json.loads(first_line)
+            if r_json.get("errors"):
+                err0 = r_json["errors"][0] if isinstance(r_json["errors"], list) and r_json["errors"] else {}
+                summary = str(err0.get("summary") or "").strip()
+                desc = str(err0.get("description") or err0.get("message") or "").strip()
+                self.last_error = f"{summary} - {desc}".strip(" -")
+                msg_lower = str(err0.get("message") or "").lower()
+                # Chỉ trả None để tự refresh doc_id khi lỗi liên quan đến query/doc_id
+                if any(k in msg_lower for k in ("query", "doc_id", "persisted", "not found")):
+                    return None
+                return False
+            if r_json.get("data", {}).get("group_request_to_join"):
                 return True
+        except Exception:
+            pass
+        return None
+
+    def group(self, group_id):
+        self.last_error = ""
+        if not self.fb_dtsg:
+            self.last_error = "Thiếu fb_dtsg"
+            return False
+
+        clean_gid = self._resolve_group_id(group_id)
+        if not clean_gid:
+            return False
+
+        # Cách 1: Comet GraphQL GroupCometJoinForumMutation (chuẩn Facebook Web hiện tại)
+        try:
+            res = self._send_group_join(clean_gid, self._group_join_doc_id)
+            if res is True:
+                return True
+            if res is False:
+                return False
+
+            # Nếu doc_id cũ bị lỗi/hết hạn, tự quét doc_id mới từ Facebook và thử lại 1 lần
+            old_doc_id = self._group_join_doc_id
+            new_doc_id = self._refresh_group_join_doc_id(clean_gid)
+            if new_doc_id and new_doc_id != old_doc_id:
+                res_retry = self._send_group_join(clean_gid, new_doc_id)
+                if res_retry is True:
+                    return True
         except Exception:
             pass
 
@@ -1151,6 +1442,104 @@ def choose_ttc_account():
                 time.sleep(2)
 
 
+# ==================== MENU NHIỆM VỤ & ĐIỀU KHIỂN LINH HOẠT ====================
+def select_jobs(current_configs=None):
+    """Chọn danh sách nhiệm vụ (hỗ trợ cả lúc khởi chạy và đổi trực tiếp khi đang chạy)."""
+    active_keys = {c["key"] for c in current_configs} if current_configs else set()
+
+    print(f"\n{thanhngang}")
+    print(f"{BOLD}{VANG}DANH SÁCH NHIỆM VỤ:{RESET}")
+    for k, v in NV_CONFIG.items():
+        mark = f" {LUC}[Đang chạy ✓]{RESET}" if v["key"] in active_keys else ""
+        print(f"  {THANH}[{k:>2}]{RESET} {v['name']}{mark}")
+    print(f"  {THANH}[ALL]{RESET} Chạy tất cả các nhiệm vụ có sẵn")
+    print(thanhngang)
+
+    if current_configs:
+        prompt = f"{VANG}[?] Chọn nhiệm vụ mới (VD: 1,3,5 hoặc ALL | Enter để giữ nguyên): {RESET}"
+    else:
+        prompt = f"{VANG}[?] Chọn nhiệm vụ (Ví dụ: 2,5 hoặc ALL): {RESET}"
+
+    choice_nv = input(prompt).strip()
+    if not choice_nv:
+        if current_configs:
+            print(f"{TIM}[*] Giữ nguyên danh sách nhiệm vụ hiện tại.{RESET}")
+            return current_configs
+        selected = [NV_CONFIG["2"], NV_CONFIG["5"]]
+        print(f"{TIM}[!] Mặc định tự động chọn: Like VIP Rẻ & Cảm xúc VIP Rẻ{RESET}")
+        return selected
+
+    selected_configs = []
+    if choice_nv.upper() == "ALL":
+        selected_configs = list(NV_CONFIG.values())
+    else:
+        seen = set()
+        for k in re.split(r'[,+\s]+', choice_nv):
+            if k in NV_CONFIG and k not in seen:
+                seen.add(k)
+                selected_configs.append(NV_CONFIG[k])
+
+    if not selected_configs:
+        if current_configs:
+            print(f"{DO}[!] Lựa chọn không hợp lệ, giữ nguyên nhiệm vụ cũ.{RESET}")
+            return current_configs
+        selected_configs = [NV_CONFIG["2"], NV_CONFIG["5"]]
+        print(f"{TIM}[!] Mặc định tự động chọn: Like VIP Rẻ & Cảm xúc VIP Rẻ{RESET}")
+
+    names_str = " + ".join([c["name"] for c in selected_configs])
+    print(f"{LUC}[✓] Đã chọn nhiệm vụ: {BOLD}{names_str}{RESET}")
+    return selected_configs
+
+def print_run_header(selected_configs, delay_sec):
+    names_str = " + ".join([c["key"] for c in selected_configs])
+    print(f"{LUC}[+] Đang chạy: {BOLD}{names_str}{RESET} | {VANG}Delay: {delay_sec}s{RESET}")
+    print(f"{TIM}[*] Phím nóng khi đang chạy: {THANH}[M]{TIM} Đổi nhiệm vụ ngay  |  {THANH}[P]{TIM} / {THANH}[Ctrl+C]{TIM} Menu nhanh  |  {THANH}[Q]{TIM} Thoát{RESET}")
+    print(f"{BOLD}{THANH}{'STT':^5} | {'GIỜ':^8} | {'NICK FB':^18} | {'LOẠI':^10} | {'ID BÀI/POST':^16} | {'TRẠNG THÁI':^12} | {'XU CỘNG':^10} | {'TỔNG XU':^10}{RESET}")
+    print(table_line)
+
+def live_control_menu(selected_configs, delay_sec, list_fb, fb_index):
+    """Menu tạm dừng điều khiển nhanh khi đang chạy tool."""
+    print(f"\n{thanhngang}")
+    print(f"{BOLD}{VANG}[*] MENU ĐIỀU KHIỂN NHANH (ĐANG TẠM DỪNG):{RESET}")
+    print(f"  {THANH}[1]{RESET} Đổi nhiệm vụ đang chạy ({LUC}{', '.join(c['key'] for c in selected_configs)}{RESET})")
+    print(f"  {THANH}[2]{RESET} Đổi thời gian Delay (hiện tại: {VANG}{delay_sec}s{RESET})")
+    print(f"  {THANH}[3]{RESET} Đổi nick Facebook đang chạy (hiện tại: {THANH}{list_fb[fb_index].name}{RESET})")
+    print(f"  {THANH}[4]{RESET} Tiếp tục chạy")
+    print(f"  {THANH}[0]{RESET} {DO}Thoát tool an toàn{RESET}")
+    print(thanhngang)
+
+    try:
+        opt = input(f"{VANG}[?] Nhập lựa chọn (0-4, mặc định 4): {RESET}").strip() or "4"
+    except KeyboardInterrupt:
+        return selected_configs, delay_sec, fb_index, True, False
+
+    if opt == "1":
+        new_configs = select_jobs(selected_configs)
+        return new_configs, delay_sec, fb_index, False, True
+    elif opt == "2":
+        new_delay = input_int(f"{VANG}[?] Nhập Delay mới (khuyên dùng >= 15s, Enter giữ {delay_sec}s): {RESET}", delay_sec, min_val=1)
+        print(f"{LUC}[✓] Đã cập nhật Delay: {new_delay}s{RESET}")
+        return selected_configs, new_delay, fb_index, False, True
+    elif opt == "3":
+        if len(list_fb) <= 1:
+            print(f"{TIM}[!] Hiện chỉ có 1 nick Facebook trong danh sách.{RESET}")
+            return selected_configs, delay_sec, fb_index, False, False
+        print(f"\n{VANG}[*] CHỌN NICK FACEBOOK:{RESET}")
+        for idx, fb_item in enumerate(list_fb, 1):
+            cur_mark = f" {LUC}[Đang dùng]{RESET}" if (idx - 1) == fb_index else ""
+            print(f"  {THANH}[{idx}]{RESET} {fb_item.name} (ID: {fb_item.user_id}){cur_mark}")
+        pick = input(f"{VANG}[?] Chọn nick (1-{len(list_fb)}): {RESET}").strip()
+        if pick.isdigit() and 1 <= int(pick) <= len(list_fb):
+            fb_index = int(pick) - 1
+            print(f"{LUC}[✓] Đã chuyển sang nick: {list_fb[fb_index].name}{RESET}")
+            return selected_configs, delay_sec, fb_index, False, True
+        return selected_configs, delay_sec, fb_index, False, False
+    elif opt == "0":
+        return selected_configs, delay_sec, fb_index, True, False
+
+    return selected_configs, delay_sec, fb_index, False, False
+
+
 # ==================== CHƯƠNG TRÌNH CHÍNH ====================
 def main():
     ttc, acc_ttc = choose_ttc_account()
@@ -1231,28 +1620,7 @@ def main():
     print(thanhngang)
 
     # 3. Chọn nhiệm vụ
-    print(f"{BOLD}{VANG}DANH SÁCH NHIỆM VỤ:{RESET}")
-    for k, v in NV_CONFIG.items():
-        print(f"  {THANH}[{k}]{RESET} {v['name']}")
-    print(f"  {THANH}[ALL]{RESET} Chạy tất cả các nhiệm vụ có sẵn")
-    print(thanhngang)
-
-    choice_nv = input(f"{VANG}[?] Chọn nhiệm vụ (Ví dụ: 2,3 hoặc ALL): {RESET}").strip()
-    selected_configs = []
-    if choice_nv.upper() == "ALL":
-        selected_configs = list(NV_CONFIG.values())
-    else:
-        keys = re.split(r'[,+\s]+', choice_nv)
-        for k in keys:
-            if k in NV_CONFIG:
-                selected_configs.append(NV_CONFIG[k])
-
-    if not selected_configs:
-        selected_configs = [NV_CONFIG["2"], NV_CONFIG["5"]]
-        print(f"{TIM}[!] Mặc định tự động chọn: Like VIP Rẻ & Cảm xúc VIP Rẻ{RESET}")
-
-    names_str = " + ".join([c["name"] for c in selected_configs])
-    print(f"{LUC}[✓] Đã chọn nhiệm vụ: {BOLD}{names_str}{RESET}")
+    selected_configs = select_jobs()
     print(thanhngang)
 
     # 4. Cấu hình Delay & Chống Block
@@ -1263,9 +1631,7 @@ def main():
 
     clear_screen()
     banner()
-    print(f"{LUC}[+] Bắt đầu chạy tool... Nhấn Ctrl+C để dừng an toàn.{RESET}")
-    print(f"{BOLD}{THANH}{'STT':^5} | {'GIỜ':^8} | {'NICK FB':^18} | {'LOẠI':^10} | {'ID BÀI/POST':^16} | {'TRẠNG THÁI':^12} | {'XU CỘNG':^10} | {'TỔNG XU':^10}{RESET}")
-    print(thanhngang)
+    print_run_header(selected_configs, delay_sec)
 
     stt_total = 0
     fb_index = 0
@@ -1273,13 +1639,43 @@ def main():
     fail_streak = 0
     configured_fb_id = None
 
+    def handle_action(action):
+        nonlocal selected_configs, delay_sec, fb_index, jobs_done_current_acc, fail_streak
+        sys.stdout.write("\r\033[2K\033[?25h")
+        sys.stdout.flush()
+        if action == 'quit':
+            print(f"\n{VANG}[*] Đã nhận lệnh thoát. Tạm biệt!{RESET}")
+            return 'quit'
+        if action == 'switch_jobs':
+            selected_configs = select_jobs(selected_configs)
+            print_run_header(selected_configs, delay_sec)
+            return 'restart_loop'
+        if action == 'menu':
+            old_fb = fb_index
+            selected_configs, delay_sec, fb_index, should_quit, changed = live_control_menu(
+                selected_configs, delay_sec, list_fb, fb_index
+            )
+            if should_quit:
+                print(f"\n{VANG}[*] Đã dừng tool an toàn. Tạm biệt!{RESET}")
+                return 'quit'
+            if fb_index != old_fb:
+                jobs_done_current_acc = 0
+                fail_streak = 0
+            if changed:
+                print_run_header(selected_configs, delay_sec)
+                return 'restart_loop'
+            print(f"{LUC}[+] Tiếp tục chạy...{RESET}")
+            return 'continue'
+        return None
+
     while True:
         try:
             current_fb = list_fb[fb_index]
             
             # Cấu hình nick FB lên TTC khi mới bắt đầu hoặc khi đổi nick
             if configured_fb_id != current_fb.user_id:
-                cfg_res = ttc.cauhinh(current_fb.user_id)
+                with LiveSpinner(f"Đang cấu hình nick TTC ({current_fb.user_id})..."):
+                    cfg_res = ttc.cauhinh(current_fb.user_id)
                 if cfg_res == "1":
                     configured_fb_id = current_fb.user_id
                     print(f"{LUC}[✓] Đã đặt nick cấu hình TTC: {current_fb.name} ({current_fb.user_id}){RESET}")
@@ -1288,30 +1684,79 @@ def main():
                     configured_fb_id = current_fb.user_id
 
             # Xáo trộn thứ tự các loại nhiệm vụ đã chọn
-            random.shuffle(selected_configs)
+            run_configs = list(selected_configs)
+            random.shuffle(run_configs)
             found_any_job = False
+            need_restart_loop = False
+            should_exit = False
 
-            for cfg in selected_configs:
-                jobs = ttc.getjob(cfg["get_url"])
+            for cfg in run_configs:
+                hk = poll_hotkey()
+                if hk:
+                    res_act = handle_action(hk)
+                    if res_act == 'quit':
+                        should_exit = True
+                        break
+                    if res_act == 'restart_loop':
+                        need_restart_loop = True
+                        break
+
+                with LiveSpinner(f"Đang tải nhiệm vụ [{cfg['key']}]...", clear_on_exit=False) as sp:
+                    jobs = ttc.getjob(cfg["get_url"])
+                    queued_act = sp.pending_action
+
+                if queued_act:
+                    sys.stdout.write("\r\033[2K")
+                    sys.stdout.flush()
+                    res_act = handle_action(queued_act)
+                    if res_act == 'quit':
+                        should_exit = True
+                        break
+                    if res_act == 'restart_loop':
+                        need_restart_loop = True
+                        break
+
                 if not jobs:
                     continue
 
                 found_any_job = True
                 for job in jobs:
+                    hk = poll_hotkey()
+                    if hk:
+                        sys.stdout.write("\r\033[2K")
+                        sys.stdout.flush()
+                        res_act = handle_action(hk)
+                        if res_act == 'quit':
+                            should_exit = True
+                            break
+                        if res_act == 'restart_loop':
+                            need_restart_loop = True
+                            break
+
                     post_id = str(job.get("idpost") or job.get("id") or "").strip()
                     display_id = extract_post_id(job) or post_id
                     short_id = (display_id[:14] + "..") if len(display_id) > 16 else display_id
                     now_str = datetime.now().strftime("%H:%M:%S")
                     short_name = (current_fb.name[:16] + "..") if len(current_fb.name) > 18 else current_fb.name
+                    queued_act = None
 
-                    # Thực hiện nhiệm vụ trên Facebook
-                    success = do_job(current_fb, job, cfg["key"])
-                    
+                    # Thực hiện nhiệm vụ trên Facebook với spinner xoay mượt
+                    with LiveSpinner(f"Đang làm [{cfg['key']}] ID {short_id}...", clear_on_exit=False) as sp:
+                        success = do_job(current_fb, job, cfg["key"])
+                        if sp.pending_action:
+                            queued_act = sp.pending_action
+
                     if success:
-                        # Đợi 5 giây trước khi gửi request nhận tiền (theo chuẩn quy định của TTC tránh lỗi Đợi 5s)
-                        time.sleep(5)
+                        # Đếm ngược 5 giây mượt trước khi nhận xu (giữ nguyên phím nóng nếu người dùng đã bấm)
+                        claim_hk = Delay(5, label=f"Xác nhận [{cfg['key']}]", allow_interrupt=False, clear_on_done=False)
+                        if claim_hk:
+                            queued_act = claim_hk
+
                         loaicx_claim = job.get("loaicx") if cfg["key"] == "CX_CMT" else None
-                        res_claim = ttc.nhanxu(cfg["claim_url"], post_id, loaicx=loaicx_claim)
+                        with LiveSpinner(f"Đang nhận xu [{cfg['key']}] ID {short_id}...", clear_on_exit=True) as sp:
+                            res_claim = ttc.nhanxu(cfg["claim_url"], post_id, loaicx=loaicx_claim)
+                            if sp.pending_action:
+                                queued_act = sp.pending_action
                         stt_total += 1
                         
                         if res_claim.get("success") and res_claim.get("xu_them", 0) > 0:
@@ -1327,10 +1772,24 @@ def main():
                             xu_total_str = f"{res_claim.get('xu_tong', ttc.current_xu)}"
                             print(f"{DO}{stt_total:^5}{RESET} | {TRANG}{now_str:^8}{RESET} | {THANH}{short_name:^18}{RESET} | {VANG}{cfg['key']:^10}{RESET} | {TRANG}{short_id:^16}{RESET} | {DO}{short_err:^12}{RESET} | {DO}{'+0':^10}{RESET} | {VANG}{xu_total_str:^10}{RESET}")
                     else:
+                        sys.stdout.write("\r\033[2K")
+                        sys.stdout.flush()
                         fail_streak += 1
                         stt_total += 1
                         xu_total_str = f"{getattr(ttc, 'current_xu', '')}"
                         print(f"{DO}{stt_total:^5}{RESET} | {TRANG}{now_str:^8}{RESET} | {THANH}{short_name:^18}{RESET} | {VANG}{cfg['key']:^10}{RESET} | {TRANG}{short_id:^16}{RESET} | {DO}{'FB FAILED':^12}{RESET} | {DO}{'-':^10}{RESET} | {VANG}{xu_total_str:^10}{RESET}")
+                        if getattr(current_fb, "last_error", ""):
+                            print(f"      {VANG}↳ Facebook: {current_fb.last_error}{RESET}")
+
+                    # Nếu người dùng bấm phím nóng trong lúc đang làm job/nhận xu thì xử lý ngay sau khi xong job
+                    if queued_act:
+                        res_act = handle_action(queued_act)
+                        if res_act == 'quit':
+                            should_exit = True
+                            break
+                        if res_act == 'restart_loop':
+                            need_restart_loop = True
+                            break
 
                     # Đổi nick khi làm đủ quota hoặc lỗi liên tiếp
                     if jobs_done_current_acc >= run_per_acc or fail_streak >= job_break_limit:
@@ -1343,24 +1802,53 @@ def main():
                             break
                         elif hit_fail:
                             print(f"\n{VANG}[!] Lỗi {job_break_limit} lần liên tiếp. Tạm nghỉ 30s bảo vệ nick...{RESET}\n")
-                            Delay(30)
+                            act = Delay(30, label="Tạm nghỉ bảo vệ nick", clear_on_done=False)
+                            if act:
+                                res_act = handle_action(act)
+                                if res_act == 'quit':
+                                    should_exit = True
+                                elif res_act == 'restart_loop':
+                                    need_restart_loop = True
                             break
 
-                    Delay(delay_sec)
+                    act = Delay(delay_sec, clear_on_done=False)
+                    if act:
+                        res_act = handle_action(act)
+                        if res_act == 'quit':
+                            should_exit = True
+                            break
+                        if res_act == 'restart_loop':
+                            need_restart_loop = True
+                            break
 
-                if configured_fb_id != list_fb[fb_index].user_id:
+                if should_exit or need_restart_loop or configured_fb_id != list_fb[fb_index].user_id:
                     break
 
+            if should_exit:
+                break
+            if need_restart_loop:
+                continue
+
             if not found_any_job:
-                print(f"\r{DO}[!] Các nhiệm vụ đã chọn hiện đang hết job hoặc đang chờ countdown. Chờ 15s kiểm tra lại...{RESET}   ", end="", flush=True)
-                time.sleep(15)
+                act = Delay(15, label="Hết job / chờ countdown", clear_on_done=False)
+                if act:
+                    res_act = handle_action(act)
+                    if res_act == 'quit':
+                        break
 
         except KeyboardInterrupt:
-            print(f"\n\n{VANG}[*] Đã nhận lệnh dừng từ bàn phím. Tạm biệt!{RESET}")
-            break
+            res_act = handle_action('menu')
+            if res_act == 'quit':
+                break
         except Exception as e:
-            print(f"\n{DO}[!] Lỗi hệ thống: {e}{RESET}")
-            time.sleep(5)
+            sys.stdout.write("\r\033[2K\033[?25h")
+            sys.stdout.flush()
+            print(f"{DO}[!] Lỗi hệ thống: {e}{RESET}")
+            act = Delay(5, label="Thử lại sau lỗi", clear_on_done=False)
+            if act:
+                res_act = handle_action(act)
+                if res_act == 'quit':
+                    break
 
 if __name__ == "__main__":
     main()
