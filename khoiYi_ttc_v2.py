@@ -13,6 +13,7 @@ import json
 import base64
 import uuid
 import random
+import html
 from datetime import datetime
 import requests
 
@@ -240,13 +241,17 @@ class Facebook:
             pass
 
     def info(self):
-        try:
-            res = self.session.get(f"https://m.facebook.com/{self.user_id}", headers=self.headers, timeout=15)
-            title_m = re.findall(r'<title>(.*?)</title>', res.text)
-            if title_m and "Facebook" not in title_m[0] and "Error" not in title_m[0]:
-                self.name = title_m[0].strip()
-        except Exception:
-            pass
+        if self.user_id:
+            try:
+                m_headers = self.headers.copy()
+                m_headers['authority'] = 'm.facebook.com'
+                m_headers['user-agent'] = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
+                res = self.session.get(f"https://m.facebook.com/{self.user_id}", headers=m_headers, timeout=15)
+                title_m = re.findall(r'<title>(.*?)</title>', res.text)
+                if title_m and "Facebook" not in title_m[0] and "Error" not in title_m[0] and "Đăng nhập" not in title_m[0]:
+                    self.name = html.unescape(title_m[0]).strip()
+            except Exception:
+                pass
         return {"id": self.user_id, "name": self.name, "is_live": self.is_live, "has_dtsg": bool(self.fb_dtsg)}
 
     def _find_page_feedback_id(self, post_id):
@@ -681,48 +686,60 @@ class Facebook:
 # ==================== TUONG TAC CHEO API ====================
 NV_CONFIG = {
     "1": {
-        "name": "LIKE BÀI VIẾT",
+        "name": "LIKE VIP (BÀI VIẾT)",
         "key": "LIKE",
-        "get_url": "/kiemtien/getpost.php",
-        "claim_url": "/kiemtien/nhantien.php"
+        "get_url": "/kiemtien/likepostvipcheo/getpost.php",
+        "claim_url": "/kiemtien/likepostvipcheo/nhantien.php"
     },
     "2": {
+        "name": "LIKE VIP RẺ (BÀI VIẾT)",
+        "key": "LIKE_RE",
+        "get_url": "/kiemtien/likepostvipre/getpost.php",
+        "claim_url": "/kiemtien/likepostvipre/nhantien.php"
+    },
+    "3": {
         "name": "THEO DÕI (SUB)",
         "key": "SUB",
         "get_url": "/kiemtien/subcheo/getpost.php",
         "claim_url": "/kiemtien/subcheo/nhantien.php"
     },
-    "3": {
+    "4": {
         "name": "CẢM XÚC VIP (REACTION)",
         "key": "CX",
         "get_url": "/kiemtien/camxucvipcheo/getpost.php",
         "claim_url": "/kiemtien/camxucvipcheo/nhantien.php"
     },
-    "4": {
+    "5": {
+        "name": "CẢM XÚC VIP RẺ",
+        "key": "CX_RE",
+        "get_url": "/kiemtien/camxucvipre/getpost.php",
+        "claim_url": "/kiemtien/camxucvipre/nhantien.php"
+    },
+    "6": {
         "name": "BÌNH LUẬN (COMMENT)",
         "key": "CMT",
         "get_url": "/kiemtien/cmtcheo/getpost.php",
         "claim_url": "/kiemtien/cmtcheo/nhantien.php"
     },
-    "5": {
+    "7": {
         "name": "CHIA SẺ (SHARE)",
         "key": "SHARE",
         "get_url": "/kiemtien/sharecheo/getpost.php",
         "claim_url": "/kiemtien/sharecheo/nhantien.php"
     },
-    "6": {
+    "8": {
         "name": "LIKE FANPAGE (PAGE)",
         "key": "PAGE",
         "get_url": "/kiemtien/likepagecheo/getpost.php",
         "claim_url": "/kiemtien/likepagecheo/nhantien.php"
     },
-    "7": {
+    "9": {
         "name": "CẢM XÚC BÌNH LUẬN",
         "key": "CX_CMT",
         "get_url": "/kiemtien/camxuccheobinhluan/getpost.php",
         "claim_url": "/kiemtien/camxuccheobinhluan/nhantien.php"
     },
-    "8": {
+    "10": {
         "name": "THAM GIA NHÓM (GROUP)",
         "key": "GROUP",
         "get_url": "/kiemtien/thamgianhomcheo/getpost.php",
@@ -738,51 +755,156 @@ class TuongTacCheo:
         self.ss.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
             'Accept': 'application/json, text/javascript, */*; q=0.01',
-            'X-Requested-With': 'XMLHttpRequest'
+            'X-Requested-With': 'XMLHttpRequest',
+            'Referer': f'{self.BASE_URL}/kiemtien/'
         })
-        if "PHPSESSID=" in token_or_cookie:
-            self.ss.headers['Cookie'] = token_or_cookie
-        else:
-            self.ss.headers['Cookie'] = f"access_token={token_or_cookie}; TUNGTOK={token_or_cookie}"
-        self.token = token_or_cookie
+        self.token = token_or_cookie.strip()
+        self.is_cookie_auth = "PHPSESSID=" in self.token
+        if self.is_cookie_auth:
+            self.ss.headers['Cookie'] = self.token
+        self.user = ""
         self.current_xu = 0
+        self.is_logged_in = False
+        self.endpoint_cooldowns = {}
 
-    def info(self):
+    @staticmethod
+    def _parse_xu(val):
+        digits = re.sub(r'[^\d-]', '', str(val))
+        return int(digits) if digits and digits != '-' else 0
+
+    def login(self):
+        """Đăng nhập TTC chuẩn bằng POST /logintoken.php với access_token (hoặc kiểm tra PHPSESSID nếu dùng cookie)."""
+        if self.is_cookie_auth:
+            return self._fetch_home_info()
+
+        try:
+            # Xóa Cookie header thủ công nếu có để Session tự lưu PHPSESSID từ logintoken.php
+            self.ss.headers.pop('Cookie', None)
+            self.ss.cookies.clear()
+            res = self.ss.post(
+                f"{self.BASE_URL}/logintoken.php",
+                data={"access_token": self.token},
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": self.BASE_URL,
+                    "Referer": f"{self.BASE_URL}/"
+                },
+                timeout=15
+            )
+            try:
+                res_json = res.json()
+            except Exception:
+                return {"status": "error", "msg": f"Phản hồi không hợp lệ từ TTC (HTTP {res.status_code})"}
+
+            if isinstance(res_json, dict) and res_json.get("status") == "success":
+                data = res_json.get("data") or {}
+                user = str(data.get("user") or "").strip()
+                clean_xu = self._parse_xu(data.get("sodu", 0))
+                if not user:
+                    return {"status": "error", "msg": "Không lấy được tên tài khoản từ TTC"}
+                self.user = user
+                self.current_xu = clean_xu
+                self.is_logged_in = True
+                return {"status": "success", "user": self.user, "xu": str(self.current_xu)}
+
+            err_msg = res_json.get("mess") or res_json.get("error") or "Sai Access_token hoặc đăng nhập thất bại"
+            self.is_logged_in = False
+            return {"status": "error", "msg": str(err_msg)}
+        except Exception as e:
+            self.is_logged_in = False
+            return {"status": "error", "msg": str(e)}
+
+    def _fetch_home_info(self):
         try:
             res = self.ss.get(f"{self.BASE_URL}/home.php", timeout=15)
-            xu_match = re.findall(r'id="soduchinh">([^<]+)<', res.text)
-            user_match = re.findall(r'class="username"[^>]*>([^<]+)<', res.text)
-            xu = xu_match[0] if xu_match else "0"
-            user = user_match[0].strip() if user_match else "User"
-            clean_xu = int(str(xu).replace(",", "").replace(".", "").strip())
+            xu_match = re.findall(r'id="soduchinh"[^>]*>([^<]+)<', res.text)
+            if not xu_match:
+                self.is_logged_in = False
+                return {"status": "error", "msg": "Phiên đăng nhập đã hết hạn hoặc Cookie/Token không hợp lệ"}
+
+            user_match = (
+                re.findall(r'var\s+username\s*=\s*["\']([^"\']+)["\']', res.text)
+                or re.findall(r'Chào mừng\s*<i>([^<]+)</i>', res.text)
+                or re.findall(r'class="username"[^>]*>([^<]+)<', res.text)
+            )
+            user = user_match[0].strip() if user_match else (self.user or "User")
+            clean_xu = self._parse_xu(xu_match[0])
+            self.user = user
             self.current_xu = clean_xu
-            return {"status": "success", "user": user, "xu": str(clean_xu)}
+            self.is_logged_in = True
+            return {"status": "success", "user": self.user, "xu": str(self.current_xu)}
         except Exception as e:
             return {"status": "error", "msg": str(e)}
+
+    def info(self):
+        if not self.is_logged_in:
+            return self.login()
+
+        home_info = self._fetch_home_info()
+        if home_info.get("status") == "success":
+            return home_info
+
+        # Tự động đăng nhập lại bằng access_token nếu phiên PHPSESSID bị hết hạn
+        if not self.is_cookie_auth:
+            return self.login()
+        return home_info
 
     def cauhinh(self, fb_id):
         try:
             url = f"{self.BASE_URL}/cauhinh/datnick.php"
-            data = {"iddat[]": fb_id, "loai": "fb"}
-            res = self.ss.post(url, data=data, timeout=15)
-            return res.text
+            data = {"iddat[]": str(fb_id), "loai": "fb"}
+            res = self.ss.post(
+                url,
+                data=data,
+                headers={"Referer": f"{self.BASE_URL}/cauhinh/facebook.php"},
+                timeout=15
+            )
+            return res.text.strip()
         except Exception:
             return ""
 
     def getjob(self, endpoint):
+        now = time.time()
+        next_ok = self.endpoint_cooldowns.get(endpoint, 0)
+        if now < next_ok:
+            return []
+
         try:
-            res = self.ss.get(f"{self.BASE_URL}{endpoint}", timeout=15)
+            res = self.ss.get(
+                f"{self.BASE_URL}{endpoint}",
+                headers={"Referer": f"{self.BASE_URL}/kiemtien/"},
+                timeout=15
+            )
             data = res.json()
             if isinstance(data, list):
                 return data
+            if isinstance(data, dict):
+                countdown = data.get("countdown")
+                if countdown:
+                    try:
+                        # Lưu thời gian chờ tránh spam endpoint bị văng tài khoản
+                        self.endpoint_cooldowns[endpoint] = time.time() + min(int(countdown), 300)
+                    except Exception:
+                        pass
+                err = str(data.get("error") or "")
+                # Nếu mất phiên đăng nhập và dùng access_token thì tự đăng nhập lại
+                if not self.is_cookie_auth and any(k in err.lower() for k in ["đăng nhập", "login", "token"]):
+                    self.login()
             return []
         except Exception:
             return []
 
-    def nhanxu(self, endpoint, post_id):
+    def nhanxu(self, endpoint, post_id, loaicx=None):
         try:
             data = {"id": post_id}
-            res = self.ss.post(f"{self.BASE_URL}{endpoint}", data=data, timeout=15)
+            if loaicx:
+                data["loaicx"] = str(loaicx).upper()
+            res = self.ss.post(
+                f"{self.BASE_URL}{endpoint}",
+                data=data,
+                headers={"Referer": f"{self.BASE_URL}/kiemtien/"},
+                timeout=15
+            )
 
             try:
                 res_data = res.json()
@@ -877,12 +999,18 @@ class TuongTacCheo:
 
 # ==================== THỰC THI NHIỆM VỤ ====================
 def extract_post_id(job):
+    # Ưu tiên trường idfb (các job VIP của TTC dùng idpost dạng mã hóa và để ID Facebook thật trong idfb / link)
+    idfb = str(job.get("idfb") or "").strip()
+    if idfb and not idfb.startswith("http") and "facebook.com" not in idfb:
+        return idfb
+
     raw_id = str(job.get("idpost") or job.get("id") or "").strip()
     link = str(job.get("link") or "").strip()
-    
-    if raw_id and not raw_id.startswith("http") and "facebook.com" not in raw_id:
+
+    # Chỉ dùng trực tiếp raw_id nếu nó là ID số Facebook thực (vd: 123456 hoặc 123_456)
+    if raw_id and re.fullmatch(r'\d+(?:_\d+)?', raw_id):
         return raw_id
-    
+
     target_str = link if (link and ("http" in link or "facebook.com" in link)) else raw_id
     if target_str:
         m1 = re.findall(r'story_fbid=(\d+)', target_str)
@@ -911,11 +1039,11 @@ def do_job(fb, job, job_key):
     if not post_id:
         return False
 
-    if job_key == "LIKE":
+    if job_key in ("LIKE", "LIKE_RE"):
         return fb.reaction(post_id, "LIKE")
     elif job_key == "SUB":
         return fb.follow(post_id)
-    elif job_key == "CX":
+    elif job_key in ("CX", "CX_RE"):
         loaicx = job.get("loaicx", "LIKE").upper()
         return fb.reaction(post_id, loaicx)
     elif job_key == "CMT":
@@ -949,44 +1077,56 @@ def save_tokens(tokens):
     with open(TOKEN_FILE, "w", encoding="utf-8") as f:
         json.dump(tokens, f, ensure_ascii=False, indent=2)
 
+def input_int(prompt, default, min_val=1):
+    while True:
+        raw = input(prompt).strip()
+        if not raw:
+            return default
+        if raw.isdigit() and int(raw) >= min_val:
+            return int(raw)
+        print(f"{DO}[!] Vui lòng nhập số nguyên >= {min_val}!{RESET}")
+
 def choose_ttc_account():
     tokens = load_saved_tokens()
     while True:
         banner()
-        print(f"{VANG}[*] QUẢN LÝ TÀI KHOẢN TUONGTACCHEO:{RESET}")
+        print(f"{VANG}[*] QUẢN LÝ TÀI KHOẢN TUONGTACCHEO (Đăng nhập bằng Access_token):{RESET}")
         if tokens:
             for i, acc in enumerate(tokens, 1):
-                print(f"  {THANH}[{i}]{RESET} Tài khoản: {LUC}{acc.get('user', 'User')}{RESET} | Xu: {VANG}{acc.get('xu', '0')}{RESET} | Cookie: {TRANG}{acc.get('token')[:25]}...{RESET}")
-            print(f"  {THANH}[{len(tokens) + 1}]{RESET} {VANG}Thêm Cookie / Token TTC mới{RESET}")
+                tok_preview = str(acc.get('token', ''))[:25]
+                print(f"  {THANH}[{i}]{RESET} Tài khoản: {LUC}{acc.get('user', 'User')}{RESET} | Xu: {VANG}{acc.get('xu', '0')}{RESET} | Token: {TRANG}{tok_preview}...{RESET}")
+            print(f"  {THANH}[{len(tokens) + 1}]{RESET} {VANG}Thêm Access_token TTC mới{RESET}")
             print(f"  {THANH}[{len(tokens) + 2}]{RESET} {DO}Xóa tài khoản đã lưu{RESET}")
             print(thanhngang)
             choice = input(f"{VANG}[?] Nhập lựa chọn (1-{len(tokens) + 2}): {RESET}").strip()
-            
+
             if choice.isdigit():
                 c_idx = int(choice)
                 if 1 <= c_idx <= len(tokens):
                     selected = tokens[c_idx - 1]
                     ttc = TuongTacCheo(selected["token"])
-                    info = ttc.info()
+                    info = ttc.login()
                     if info.get("status") == "success":
+                        selected["user"] = info.get("user")
                         selected["xu"] = info.get("xu")
                         save_tokens(tokens)
                         return ttc, selected
                     else:
-                        print(f"{DO}[!] Token/Cookie này đã hết hạn. Hãy thêm lại!{RESET}")
+                        print(f"{DO}[!] Đăng nhập thất bại: {info.get('msg', 'Token đã hết hạn')}{RESET}")
                         time.sleep(2)
                         continue
                 elif c_idx == len(tokens) + 1:
-                    new_token = input(f"\n{VANG}[?] Nhập Cookie hoặc Token TTC mới: {RESET}").strip()
+                    new_token = input(f"\n{VANG}[?] Nhập Access_token TTC mới: {RESET}").strip()
                     if new_token:
                         ttc = TuongTacCheo(new_token)
-                        info = ttc.info()
+                        info = ttc.login()
                         if info.get("status") == "success":
-                            tokens.append({"user": info.get("user"), "token": new_token, "xu": info.get("xu")})
+                            entry = {"user": info.get("user"), "token": new_token, "xu": info.get("xu")}
+                            tokens.append(entry)
                             save_tokens(tokens)
                             return ttc, tokens[-1]
                         else:
-                            print(f"{DO}[!] Đăng nhập thất bại. Vui lòng kiểm tra lại!{RESET}")
+                            print(f"{DO}[!] Đăng nhập thất bại: {info.get('msg', 'Vui lòng kiểm tra lại Access_token!')}{RESET}")
                             time.sleep(2)
                 elif c_idx == len(tokens) + 2:
                     del_idx = input(f"{DO}[?] Nhập số thứ tự tài khoản muốn xóa (1-{len(tokens)}): {RESET}").strip()
@@ -997,17 +1137,17 @@ def choose_ttc_account():
                         time.sleep(1)
         else:
             print(f"{TIM}[!] Chưa có tài khoản TTC nào được lưu trong máy.{RESET}")
-            new_token = input(f"{VANG}[?] Nhập Cookie hoặc Token TuongTacCheo: {RESET}").strip()
+            new_token = input(f"{VANG}[?] Nhập Access_token TuongTacCheo: {RESET}").strip()
             if not new_token:
                 continue
             ttc = TuongTacCheo(new_token)
-            info = ttc.info()
+            info = ttc.login()
             if info.get("status") == "success":
                 entry = {"user": info.get("user"), "token": new_token, "xu": info.get("xu")}
                 save_tokens([entry])
                 return ttc, entry
             else:
-                print(f"{DO}[!] Đăng nhập thất bại. Kiểm tra lại Cookie/Token!{RESET}")
+                print(f"{DO}[!] Đăng nhập thất bại: {info.get('msg', 'Kiểm tra lại Access_token!')}{RESET}")
                 time.sleep(2)
 
 
@@ -1059,7 +1199,7 @@ def main():
         print(f"{DO}[!] Bạn chưa nhập Cookie Facebook nào!{RESET}")
         return
 
-    print(f"\n{CYAN if 'CYAN' in globals() else THANH}[*] Đang kiểm tra trạng thái các Cookie Facebook...{RESET}")
+    print(f"\n{THANH}[*] Đang kiểm tra trạng thái các Cookie Facebook...{RESET}")
     list_fb = []
     for idx, c_raw in enumerate(list_cookie_raw, 1):
         # Làm sạch cookie
@@ -1108,17 +1248,17 @@ def main():
                 selected_configs.append(NV_CONFIG[k])
 
     if not selected_configs:
-        selected_configs = [NV_CONFIG["2"], NV_CONFIG["3"]]
-        print(f"{TIM}[!] Mặc định tự động chọn: Sub & Cảm xúc{RESET}")
+        selected_configs = [NV_CONFIG["2"], NV_CONFIG["5"]]
+        print(f"{TIM}[!] Mặc định tự động chọn: Like VIP Rẻ & Cảm xúc VIP Rẻ{RESET}")
 
     names_str = " + ".join([c["name"] for c in selected_configs])
     print(f"{LUC}[✓] Đã chọn nhiệm vụ: {BOLD}{names_str}{RESET}")
     print(thanhngang)
 
     # 4. Cấu hình Delay & Chống Block
-    delay_sec = int(input(f"{VANG}[?] Nhập Delay giữa các nhiệm vụ (khuyên dùng >= 15s): {RESET}").strip() or "15")
-    run_per_acc = int(input(f"{VANG}[?] Làm bao nhiêu nhiệm vụ thì đổi nick FB (mặc định 10): {RESET}").strip() or "10")
-    job_break_limit = int(input(f"{VANG}[?] Lỗi bao nhiêu lần liên tiếp thì đổi nick FB (mặc định 3): {RESET}").strip() or "3")
+    delay_sec = input_int(f"{VANG}[?] Nhập Delay giữa các nhiệm vụ (khuyên dùng >= 15s): {RESET}", 15, min_val=1)
+    run_per_acc = input_int(f"{VANG}[?] Làm bao nhiêu nhiệm vụ thì đổi nick FB (mặc định 10): {RESET}", 10, min_val=1)
+    job_break_limit = input_int(f"{VANG}[?] Lỗi bao nhiêu lần liên tiếp thì đổi nick FB (mặc định 3): {RESET}", 3, min_val=1)
     print(thanhngang)
 
     clear_screen()
@@ -1131,14 +1271,21 @@ def main():
     fb_index = 0
     jobs_done_current_acc = 0
     fail_streak = 0
+    configured_fb_id = None
 
     while True:
         try:
             current_fb = list_fb[fb_index]
             
-            # Cấu hình nick FB lên TTC
-            if jobs_done_current_acc == 0:
-                ttc.cauhinh(current_fb.user_id)
+            # Cấu hình nick FB lên TTC khi mới bắt đầu hoặc khi đổi nick
+            if configured_fb_id != current_fb.user_id:
+                cfg_res = ttc.cauhinh(current_fb.user_id)
+                if cfg_res == "1":
+                    configured_fb_id = current_fb.user_id
+                    print(f"{LUC}[✓] Đã đặt nick cấu hình TTC: {current_fb.name} ({current_fb.user_id}){RESET}")
+                else:
+                    print(f"{DO}[!] Đặt nick cấu hình TTC thất bại cho ID {current_fb.user_id} (Phản hồi: {cfg_res or 'Trống'}). Hãy đảm bảo đã thêm nick FB này vào mục Cấu hình Facebook trên TTC!{RESET}")
+                    configured_fb_id = current_fb.user_id
 
             # Xáo trộn thứ tự các loại nhiệm vụ đã chọn
             random.shuffle(selected_configs)
@@ -1151,7 +1298,9 @@ def main():
 
                 found_any_job = True
                 for job in jobs:
-                    post_id = job.get("idpost") or job.get("id") or ""
+                    post_id = str(job.get("idpost") or job.get("id") or "").strip()
+                    display_id = extract_post_id(job) or post_id
+                    short_id = (display_id[:14] + "..") if len(display_id) > 16 else display_id
                     now_str = datetime.now().strftime("%H:%M:%S")
                     short_name = (current_fb.name[:16] + "..") if len(current_fb.name) > 18 else current_fb.name
 
@@ -1161,7 +1310,8 @@ def main():
                     if success:
                         # Đợi 5 giây trước khi gửi request nhận tiền (theo chuẩn quy định của TTC tránh lỗi Đợi 5s)
                         time.sleep(5)
-                        res_claim = ttc.nhanxu(cfg["claim_url"], post_id)
+                        loaicx_claim = job.get("loaicx") if cfg["key"] == "CX_CMT" else None
+                        res_claim = ttc.nhanxu(cfg["claim_url"], post_id, loaicx=loaicx_claim)
                         stt_total += 1
                         
                         if res_claim.get("success") and res_claim.get("xu_them", 0) > 0:
@@ -1169,35 +1319,40 @@ def main():
                             fail_streak = 0
                             xu_plus = f"+{res_claim.get('xu_them')}"
                             xu_total_str = f"{res_claim.get('xu_tong', ttc.current_xu)}"
-                            print(f"{LUC}{stt_total:^5}{RESET} | {TRANG}{now_str:^8}{RESET} | {THANH}{short_name:^18}{RESET} | {VANG}{cfg['key']:^10}{RESET} | {TRANG}{post_id:^16}{RESET} | {LUC}{'SUCCESS':^12}{RESET} | {LUC}{xu_plus:^10}{RESET} | {VANG}{xu_total_str:^10}{RESET}")
+                            print(f"{LUC}{stt_total:^5}{RESET} | {TRANG}{now_str:^8}{RESET} | {THANH}{short_name:^18}{RESET} | {VANG}{cfg['key']:^10}{RESET} | {TRANG}{short_id:^16}{RESET} | {LUC}{'SUCCESS':^12}{RESET} | {LUC}{xu_plus:^10}{RESET} | {VANG}{xu_total_str:^10}{RESET}")
                         else:
                             fail_streak += 1
                             err_msg = res_claim.get("error", "LỖI NHẬN XU")
                             short_err = (err_msg[:10] + "..") if len(err_msg) > 12 else err_msg
                             xu_total_str = f"{res_claim.get('xu_tong', ttc.current_xu)}"
-                            print(f"{DO}{stt_total:^5}{RESET} | {TRANG}{now_str:^8}{RESET} | {THANH}{short_name:^18}{RESET} | {VANG}{cfg['key']:^10}{RESET} | {TRANG}{post_id:^16}{RESET} | {DO}{short_err:^12}{RESET} | {DO}{'+0':^10}{RESET} | {VANG}{xu_total_str:^10}{RESET}")
+                            print(f"{DO}{stt_total:^5}{RESET} | {TRANG}{now_str:^8}{RESET} | {THANH}{short_name:^18}{RESET} | {VANG}{cfg['key']:^10}{RESET} | {TRANG}{short_id:^16}{RESET} | {DO}{short_err:^12}{RESET} | {DO}{'+0':^10}{RESET} | {VANG}{xu_total_str:^10}{RESET}")
                     else:
                         fail_streak += 1
                         stt_total += 1
                         xu_total_str = f"{getattr(ttc, 'current_xu', '')}"
-                        print(f"{DO}{stt_total:^5}{RESET} | {TRANG}{now_str:^8}{RESET} | {THANH}{short_name:^18}{RESET} | {VANG}{cfg['key']:^10}{RESET} | {TRANG}{post_id:^16}{RESET} | {DO}{'FB FAILED':^12}{RESET} | {DO}{'-':^10}{RESET} | {VANG}{xu_total_str:^10}{RESET}")
+                        print(f"{DO}{stt_total:^5}{RESET} | {TRANG}{now_str:^8}{RESET} | {THANH}{short_name:^18}{RESET} | {VANG}{cfg['key']:^10}{RESET} | {TRANG}{short_id:^16}{RESET} | {DO}{'FB FAILED':^12}{RESET} | {DO}{'-':^10}{RESET} | {VANG}{xu_total_str:^10}{RESET}")
 
                     # Đổi nick khi làm đủ quota hoặc lỗi liên tiếp
                     if jobs_done_current_acc >= run_per_acc or fail_streak >= job_break_limit:
+                        hit_fail = fail_streak >= job_break_limit
+                        jobs_done_current_acc = 0
+                        fail_streak = 0
                         if len(list_fb) > 1:
                             fb_index = (fb_index + 1) % len(list_fb)
-                            jobs_done_current_acc = 0
-                            fail_streak = 0
                             print(f"\n{TIM}[*] Chuyển sang Cookie FB tiếp theo ({list_fb[fb_index].name})...{RESET}\n")
-                        break
+                            break
+                        elif hit_fail:
+                            print(f"\n{VANG}[!] Lỗi {job_break_limit} lần liên tiếp. Tạm nghỉ 30s bảo vệ nick...{RESET}\n")
+                            Delay(30)
+                            break
 
                     Delay(delay_sec)
 
-                if jobs_done_current_acc >= run_per_acc or fail_streak >= job_break_limit:
+                if configured_fb_id != list_fb[fb_index].user_id:
                     break
 
             if not found_any_job:
-                print(f"\r{DO}[!] Các nhiệm vụ đã chọn hiện đang hết job trên web. Chờ 15s kiểm tra lại...{RESET}   ", end="", flush=True)
+                print(f"\r{DO}[!] Các nhiệm vụ đã chọn hiện đang hết job hoặc đang chờ countdown. Chờ 15s kiểm tra lại...{RESET}   ", end="", flush=True)
                 time.sleep(15)
 
         except KeyboardInterrupt:
