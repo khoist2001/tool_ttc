@@ -1155,9 +1155,14 @@ class TuongTacCheo:
             return ""
 
     def getjob(self, endpoint):
+        """Lấy danh sách job. Trạng thái lưu ở self.last_job_status: ok / empty / countdown / error."""
+        self.last_job_status = "empty"
+        self.last_job_msg = ""
         now = time.time()
         next_ok = self.endpoint_cooldowns.get(endpoint, 0)
         if now < next_ok:
+            self.last_job_status = "countdown"
+            self.last_job_msg = f"Chờ {int(next_ok - now)}s"
             return []
 
         try:
@@ -1168,21 +1173,30 @@ class TuongTacCheo:
             )
             data = res.json()
             if isinstance(data, list):
+                self.last_job_status = "ok" if data else "empty"
                 return data
             if isinstance(data, dict):
                 countdown = data.get("countdown")
+                err = str(data.get("error") or "")
+                self.last_job_msg = err
                 if countdown:
+                    self.last_job_status = "countdown"
                     try:
                         # Lưu thời gian chờ tránh spam endpoint bị văng tài khoản
                         self.endpoint_cooldowns[endpoint] = time.time() + min(int(countdown), 300)
                     except Exception:
                         pass
-                err = str(data.get("error") or "")
+                elif err:
+                    self.last_job_status = "empty" if "hết job" in err.lower() else "error"
+                    # Endpoint báo lỗi: tạm nghỉ 30s tránh gọi liên tục
+                    self.endpoint_cooldowns[endpoint] = time.time() + 30
                 # Nếu mất phiên đăng nhập và dùng access_token thì tự đăng nhập lại
                 if not self.is_cookie_auth and any(k in err.lower() for k in ["đăng nhập", "login", "token"]):
                     self.login()
             return []
-        except Exception:
+        except Exception as e:
+            self.last_job_status = "error"
+            self.last_job_msg = str(e)
             return []
 
     def nhanxu(self, endpoint, post_id, loaicx=None):
@@ -1490,9 +1504,12 @@ def select_jobs(current_configs=None):
     print(f"{LUC}[✓] Đã chọn nhiệm vụ: {BOLD}{names_str}{RESET}")
     return selected_configs
 
-def print_run_header(selected_configs, delay_sec):
+def print_run_header(selected_configs, delay_sec, auto_switch=None):
     names_str = " + ".join([c["key"] for c in selected_configs])
-    print(f"{LUC}[+] Đang chạy: {BOLD}{names_str}{RESET} | {VANG}Delay: {delay_sec}s{RESET}")
+    auto_str = ""
+    if auto_switch is not None:
+        auto_str = f" | {THANH}Tự đổi NV: {LUC + 'BẬT' if auto_switch else DO + 'TẮT'}{RESET}"
+    print(f"{LUC}[+] Đang chạy: {BOLD}{names_str}{RESET} | {VANG}Delay: {delay_sec}s{RESET}{auto_str}")
     print(f"{TIM}[*] Phím nóng khi đang chạy: {THANH}[M]{TIM} Đổi nhiệm vụ ngay  |  {THANH}[P]{TIM} / {THANH}[Ctrl+C]{TIM} Menu nhanh  |  {THANH}[Q]{TIM} Thoát{RESET}")
     print(f"{BOLD}{THANH}{'STT':^5} | {'GIỜ':^8} | {'NICK FB':^18} | {'LOẠI':^10} | {'ID BÀI/POST':^16} | {'TRẠNG THÁI':^12} | {'XU CỘNG':^10} | {'TỔNG XU':^10}{RESET}")
     print(table_line)
@@ -1627,17 +1644,28 @@ def main():
     delay_sec = input_int(f"{VANG}[?] Nhập Delay giữa các nhiệm vụ (khuyên dùng >= 15s): {RESET}", 15, min_val=1)
     run_per_acc = input_int(f"{VANG}[?] Làm bao nhiêu nhiệm vụ thì đổi nick FB (mặc định 10): {RESET}", 10, min_val=1)
     job_break_limit = input_int(f"{VANG}[?] Lỗi bao nhiêu lần liên tiếp thì đổi nick FB (mặc định 3): {RESET}", 3, min_val=1)
+    auto_in = input(f"{VANG}[?] Tự động chuyển sang nhiệm vụ khác khi hết job / bị lỗi? (y/n, mặc định y): {RESET}").strip().lower()
+    auto_switch = auto_in != 'n'
     print(thanhngang)
 
     clear_screen()
     banner()
-    print_run_header(selected_configs, delay_sec)
+    print_run_header(selected_configs, delay_sec, auto_switch)
 
     stt_total = 0
     fb_index = 0
     jobs_done_current_acc = 0
     fail_streak = 0
     configured_fb_id = None
+
+    # Quản lý lỗi theo từng loại nhiệm vụ: lỗi liên tiếp quá TASK_FAIL_LIMIT lần -> tạm bỏ qua TASK_COOLDOWN_SEC giây
+    TASK_FAIL_LIMIT = 2
+    TASK_COOLDOWN_SEC = 300
+    task_fail = {}
+    task_cooldown = {}
+
+    def task_available(cfg):
+        return time.time() >= task_cooldown.get(cfg["key"], 0)
 
     def handle_action(action):
         nonlocal selected_configs, delay_sec, fb_index, jobs_done_current_acc, fail_streak
@@ -1648,7 +1676,9 @@ def main():
             return 'quit'
         if action == 'switch_jobs':
             selected_configs = select_jobs(selected_configs)
-            print_run_header(selected_configs, delay_sec)
+            task_fail.clear()
+            task_cooldown.clear()
+            print_run_header(selected_configs, delay_sec, auto_switch)
             return 'restart_loop'
         if action == 'menu':
             old_fb = fb_index
@@ -1662,7 +1692,9 @@ def main():
                 jobs_done_current_acc = 0
                 fail_streak = 0
             if changed:
-                print_run_header(selected_configs, delay_sec)
+                task_fail.clear()
+                task_cooldown.clear()
+                print_run_header(selected_configs, delay_sec, auto_switch)
                 return 'restart_loop'
             print(f"{LUC}[+] Tiếp tục chạy...{RESET}")
             return 'continue'
@@ -1683,14 +1715,31 @@ def main():
                     print(f"{DO}[!] Đặt nick cấu hình TTC thất bại cho ID {current_fb.user_id} (Phản hồi: {cfg_res or 'Trống'}). Hãy đảm bảo đã thêm nick FB này vào mục Cấu hình Facebook trên TTC!{RESET}")
                     configured_fb_id = current_fb.user_id
 
-            # Xáo trộn thứ tự các loại nhiệm vụ đã chọn
-            run_configs = list(selected_configs)
-            random.shuffle(run_configs)
+            # Danh sách ưu tiên: nhiệm vụ đã chọn (bỏ qua loại đang bị tạm khóa do lỗi)
+            primary = [c for c in selected_configs if task_available(c)]
+            random.shuffle(primary)
+            run_list = [(c, False) for c in primary]
+            # Dự phòng: các nhiệm vụ còn lại, chỉ quét khi nhiệm vụ đã chọn hết job / lỗi
+            if auto_switch:
+                selected_keys = {c["key"] for c in selected_configs}
+                fallback = [c for c in NV_CONFIG.values() if c["key"] not in selected_keys and task_available(c)]
+                random.shuffle(fallback)
+                run_list += [(c, True) for c in fallback]
+
             found_any_job = False
+            fallback_announced = False
             need_restart_loop = False
             should_exit = False
 
-            for cfg in run_configs:
+            for cfg, is_fallback in run_list:
+                # Đã có job ở nhiệm vụ ưu tiên thì không cần quét sang nhiệm vụ dự phòng
+                if is_fallback and found_any_job:
+                    break
+                if is_fallback and not fallback_announced:
+                    fallback_announced = True
+                    sys.stdout.write("\r\033[2K")
+                    print(f"{TIM}[↻] Nhiệm vụ đã chọn đang hết job / lỗi → đang quét các nhiệm vụ khác còn job...{RESET}")
+
                 hk = poll_hotkey()
                 if hk:
                     res_act = handle_action(hk)
@@ -1720,7 +1769,10 @@ def main():
                     continue
 
                 found_any_job = True
+                if is_fallback:
+                    print(f"{LUC}[→] Tìm thấy {len(jobs)} job ở nhiệm vụ {BOLD}{cfg['name']}{RESET}{LUC}, chuyển sang làm...{RESET}")
                 for job in jobs:
+                    switch_task = False
                     hk = poll_hotkey()
                     if hk:
                         sys.stdout.write("\r\033[2K")
@@ -1762,11 +1814,13 @@ def main():
                         if res_claim.get("success") and res_claim.get("xu_them", 0) > 0:
                             jobs_done_current_acc += 1
                             fail_streak = 0
+                            task_fail[cfg["key"]] = 0
                             xu_plus = f"+{res_claim.get('xu_them')}"
                             xu_total_str = f"{res_claim.get('xu_tong', ttc.current_xu)}"
                             print(f"{LUC}{stt_total:^5}{RESET} | {TRANG}{now_str:^8}{RESET} | {THANH}{short_name:^18}{RESET} | {VANG}{cfg['key']:^10}{RESET} | {TRANG}{short_id:^16}{RESET} | {LUC}{'SUCCESS':^12}{RESET} | {LUC}{xu_plus:^10}{RESET} | {VANG}{xu_total_str:^10}{RESET}")
                         else:
                             fail_streak += 1
+                            switch_task = True
                             err_msg = res_claim.get("error", "LỖI NHẬN XU")
                             short_err = (err_msg[:10] + "..") if len(err_msg) > 12 else err_msg
                             xu_total_str = f"{res_claim.get('xu_tong', ttc.current_xu)}"
@@ -1775,11 +1829,22 @@ def main():
                         sys.stdout.write("\r\033[2K")
                         sys.stdout.flush()
                         fail_streak += 1
+                        switch_task = True
                         stt_total += 1
                         xu_total_str = f"{getattr(ttc, 'current_xu', '')}"
                         print(f"{DO}{stt_total:^5}{RESET} | {TRANG}{now_str:^8}{RESET} | {THANH}{short_name:^18}{RESET} | {VANG}{cfg['key']:^10}{RESET} | {TRANG}{short_id:^16}{RESET} | {DO}{'FB FAILED':^12}{RESET} | {DO}{'-':^10}{RESET} | {VANG}{xu_total_str:^10}{RESET}")
                         if getattr(current_fb, "last_error", ""):
                             print(f"      {VANG}↳ Facebook: {current_fb.last_error}{RESET}")
+
+                    # Nhiệm vụ bị lỗi -> đếm lỗi theo loại, lỗi liên tiếp thì tạm khóa loại này và chuyển nhiệm vụ khác
+                    if switch_task and auto_switch:
+                        task_fail[cfg["key"]] = task_fail.get(cfg["key"], 0) + 1
+                        if task_fail[cfg["key"]] >= TASK_FAIL_LIMIT:
+                            task_cooldown[cfg["key"]] = time.time() + TASK_COOLDOWN_SEC
+                            task_fail[cfg["key"]] = 0
+                            print(f"{VANG}[↻] [{cfg['key']}] lỗi {TASK_FAIL_LIMIT} lần liên tiếp → tạm bỏ qua {TASK_COOLDOWN_SEC // 60} phút, chuyển sang nhiệm vụ khác.{RESET}")
+                        else:
+                            print(f"{VANG}[↻] [{cfg['key']}] bị lỗi → chuyển sang nhiệm vụ khác.{RESET}")
 
                     # Nếu người dùng bấm phím nóng trong lúc đang làm job/nhận xu thì xử lý ngay sau khi xong job
                     if queued_act:
@@ -1821,6 +1886,10 @@ def main():
                             need_restart_loop = True
                             break
 
+                    # Sau delay, nếu nhiệm vụ này lỗi thì rời danh sách job hiện tại để sang nhiệm vụ khác
+                    if switch_task and auto_switch:
+                        break
+
                 if should_exit or need_restart_loop or configured_fb_id != list_fb[fb_index].user_id:
                     break
 
@@ -1830,7 +1899,8 @@ def main():
                 continue
 
             if not found_any_job:
-                act = Delay(15, label="Hết job / chờ countdown", clear_on_done=False)
+                label = "Tất cả nhiệm vụ đều hết job / chờ countdown" if auto_switch else "Hết job / chờ countdown"
+                act = Delay(15, label=label, clear_on_done=False)
                 if act:
                     res_act = handle_action(act)
                     if res_act == 'quit':
