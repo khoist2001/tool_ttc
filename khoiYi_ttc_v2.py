@@ -16,6 +16,7 @@ import random
 import html
 import threading
 import atexit
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import requests
 
@@ -288,7 +289,30 @@ def load_proxies(file_path):
     if not os.path.exists(file_path):
         return []
     with open(file_path, "r", encoding="utf-8") as f:
-        return [line.strip() for line in f if line.strip()]
+        return [line.strip() for line in f if line.strip() and not line.strip().startswith("#")]
+
+def filter_live_proxies(raw_proxies, max_workers=10):
+    """Kiểm tra song song danh sách proxy, chỉ giữ lại các proxy còn sống."""
+    if not raw_proxies:
+        return [], 0
+
+    def _test_one(prx_str):
+        formatted = format_proxy(prx_str)
+        if not formatted:
+            return prx_str, False, "Invalid"
+        ok, ip = check_proxy(formatted)
+        return prx_str, ok, ip
+
+    live = []
+    dead = 0
+    workers = min(max_workers, len(raw_proxies))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for prx_str, ok, _ip in ex.map(_test_one, raw_proxies):
+            if ok:
+                live.append(prx_str)
+            else:
+                dead += 1
+    return live, dead
 
 def clean_comment_text(raw_msg):
     if not raw_msg:
@@ -355,14 +379,196 @@ class Facebook:
         self.fb_dtsg = ""
         self.jazoest = ""
         self.lsd = ""
+        self.client_rev = "1060541790"
+        self.haste_session = ""
         self.is_live = False
+        self.is_checkpoint = False
+        self.checkpoint_reason = ""
         self.last_error = ""
-        self._group_join_doc_id = "29431309663147825"
+        self._doc_ids = {
+            "CometUFIFeedbackReactMutation": "29394295053516066",
+            "CometUserFollowMutation": "30118470977749795",
+            "useCometUFICreateCommentMutation": "40023273857271114",
+            "ComposerStoryCreateMutation": "40910295371951710",
+            "GroupCometJoinForumMutation": "29431309663147825",
+        }
+        self._group_join_doc_id = self._doc_ids["GroupCometJoinForumMutation"]
         self._get_tokens()
 
     def _extract_user_id(self):
         match = re.search(r'c_user=(\d+)', self.cookie)
         return match.group(1) if match else ""
+
+    def _mark_checkpoint(self, reason):
+        self.is_checkpoint = True
+        self.is_live = False
+        self.checkpoint_reason = str(reason or "Checkpoint / hết phiên đăng nhập").strip()
+        if not self.last_error:
+            self.last_error = self.checkpoint_reason
+
+    def _check_response_checkpoint(self, res, r_json=None):
+        """Phát hiện nick bị checkpoint / hết phiên từ URL chuyển hướng hoặc lỗi GraphQL."""
+        url_lower = str(getattr(res, "url", "") or "").lower()
+        if "checkpoint" in url_lower:
+            self._mark_checkpoint("Bị chuyển hướng tới trang Checkpoint")
+            return True
+        if "/login" in url_lower or "login.php" in url_lower:
+            self._mark_checkpoint("Cookie đã hết hạn (chuyển hướng đăng nhập)")
+            return True
+
+        if isinstance(r_json, dict):
+            # Trường hợp Facebook trả lỗi top-level error (ví dụ 1357001: chưa đăng nhập)
+            top_err = r_json.get("error")
+            if isinstance(top_err, int) and top_err in (190, 1357001, 1357045, 1357053):
+                summary = str(r_json.get("errorSummary") or r_json.get("errorDescription") or f"Mã lỗi phiên {top_err}")
+                self._mark_checkpoint(summary)
+                return True
+
+            errors = r_json.get("errors")
+            if isinstance(errors, list) and errors:
+                err0 = errors[0] if isinstance(errors[0], dict) else {}
+                code = err0.get("code")
+                combined = f"{err0.get('summary', '')} {err0.get('description', '')} {err0.get('message', '')}".lower()
+                if err0.get("requires_reauth") is True or code in (190, 1357001, 1357045, 1357053):
+                    reason = str(err0.get("summary") or err0.get("description") or f"Phiên đăng nhập không hợp lệ (code {code})")
+                    self._mark_checkpoint(reason)
+                    return True
+                if any(k in combined for k in ("checkpoint", "đăng nhập lại", "not logged in", "account has been disabled", "vô hiệu hóa", "bị khóa")):
+                    reason = str(err0.get("summary") or err0.get("description") or "Tài khoản bị khóa / Checkpoint")
+                    self._mark_checkpoint(reason)
+                    return True
+        return False
+
+    def _parse_graphql_response(self, res):
+        """
+        Phân tích phản hồi GraphQL chuẩn Facebook (hỗ trợ prefix 'for (;;);' và NDJSON nhiều dòng).
+        Trả về: (r_json, is_stale_doc_id)
+        """
+        if res is None:
+            self.last_error = "Không nhận được phản hồi từ Facebook"
+            return None, False
+
+        if self._check_response_checkpoint(res):
+            return None, False
+
+        if res.status_code != 200:
+            self.last_error = f"HTTP {res.status_code}"
+            return None, False
+
+        text = (res.text or "").strip()
+        if not text:
+            self.last_error = "Phản hồi rỗng từ Facebook"
+            return None, False
+
+        clean_text = text[9:].lstrip() if text.startswith("for (;;);") else text
+        first_line = clean_text.splitlines()[0] if clean_text else ""
+        try:
+            r_json = json.loads(first_line)
+        except Exception:
+            if "checkpoint" in text.lower():
+                self._mark_checkpoint("Phát hiện Checkpoint trong phản hồi")
+            else:
+                self.last_error = "Phản hồi GraphQL không hợp lệ"
+            return None, False
+
+        if self._check_response_checkpoint(res, r_json):
+            return r_json, False
+
+        is_stale_doc = False
+        if isinstance(r_json, dict) and r_json.get("errors"):
+            errors = r_json["errors"]
+            err0 = errors[0] if isinstance(errors, list) and errors and isinstance(errors[0], dict) else {}
+            summary = str(err0.get("summary") or "").strip()
+            desc = str(err0.get("description") or err0.get("message") or "").strip()
+            self.last_error = f"{summary} - {desc}".strip(" -") or "Lỗi GraphQL không xác định"
+            msg_lower = f"{err0.get('message', '')} {err0.get('code', '')}".lower()
+            if any(k in msg_lower for k in ("query", "doc_id", "persisted", "not found", "1675012")):
+                is_stale_doc = True
+        elif isinstance(r_json, dict) and r_json.get("data"):
+            self.last_error = ""
+        return r_json, is_stale_doc
+
+    def _refresh_doc_id(self, mutation_name, page_url="https://www.facebook.com/"):
+        """Tự động quét doc_id mới nhất của mutation qua bootloader-endpoint hoặc trang Facebook."""
+        op_pat = re.escape(mutation_name) + r'_facebookRelayOperation[^;]{0,200}?exports="(\d+)"'
+
+        def _save_doc(new_id):
+            self._doc_ids[mutation_name] = new_id
+            if mutation_name == "GroupCometJoinForumMutation":
+                self._group_join_doc_id = new_id
+            return new_id
+
+        # 0. Cách nhanh nhất: gọi trực tiếp bootloader-endpoint của Facebook cho module mutation
+        try:
+            if not self.haste_session:
+                r_home = self.session.get("https://www.facebook.com/", headers=self.headers, timeout=15)
+                if not self._check_response_checkpoint(r_home):
+                    hs_m = re.search(r'"haste_session":"([^"]+)"', r_home.text)
+                    if hs_m:
+                        self.haste_session = hs_m.group(1)
+                    rev_m = re.search(r'"client_revision":(\d+)', r_home.text)
+                    if rev_m:
+                        self.client_rev = rev_m.group(1)
+
+            if self.haste_session:
+                bl_url = (
+                    f"https://www.facebook.com/ajax/bootloader-endpoint/"
+                    f"?modules={mutation_name}&__a=1&__hs={self.haste_session}"
+                    f"&__rev={self.client_rev}&__user={self.user_id}"
+                )
+                rb = self.session.get(bl_url, headers=self.headers, timeout=15)
+                if rb.status_code == 200:
+                    bl_urls = list(dict.fromkeys(
+                        u.replace('\\/', '/')
+                        for u in re.findall(r'https:\\?/\\?/static\.xx\.fbcdn\.net\\?/rsrc\.php\\?/[^"]+\.js[^"]*', rb.text)
+                    ))
+                    for js_url in bl_urls:
+                        try:
+                            jr = self.session.get(js_url, timeout=10)
+                            dm = re.search(op_pat, jr.text)
+                            if dm:
+                                return _save_doc(dm.group(1))
+                        except Exception:
+                            continue
+        except Exception:
+            pass
+
+        # 1. Dự phòng: quét trực tiếp từ trang đích
+        try:
+            res = self.session.get(page_url, headers=self.headers, timeout=15)
+            if self._check_response_checkpoint(res):
+                return None
+
+            inline_m = re.search(op_pat, res.text)
+            if inline_m:
+                return _save_doc(inline_m.group(1))
+
+            keys = []
+            for m in re.finditer(
+                r'"rds":\{"m":\[[^\]]*"' + re.escape(mutation_name) + r'"[^\]]*\],"r":\[([^\]]+)\]',
+                res.text
+            ):
+                keys.extend(re.findall(r'"([^"]+)"', m.group(1)))
+
+            seen_urls = set()
+            for k in keys:
+                um = re.search(r'"' + re.escape(k) + r'":\{"type":"js","src":"([^"]+)"', res.text)
+                if not um:
+                    continue
+                js_url = um.group(1).replace('\\/', '/')
+                if js_url in seen_urls:
+                    continue
+                seen_urls.add(js_url)
+                try:
+                    jr = self.session.get(js_url, timeout=10)
+                    dm = re.search(op_pat, jr.text)
+                    if dm:
+                        return _save_doc(dm.group(1))
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return None
 
     def _get_tokens(self):
         # 1. Thử lấy từ m.facebook.com
@@ -371,7 +577,9 @@ class Facebook:
             m_headers['authority'] = 'm.facebook.com'
             m_headers['user-agent'] = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
             res = self.session.get("https://m.facebook.com/", headers=m_headers, timeout=15)
-            
+            if self._check_response_checkpoint(res):
+                return
+
             # Tìm fb_dtsg
             dtsg_m = re.findall(r'\["DTSGInitialData",\[\],{"token":"([^"]+)"}', res.text)
             if dtsg_m:
@@ -392,10 +600,13 @@ class Facebook:
             elif self.fb_dtsg:
                 self.jazoest = "2" + str(sum(ord(c) for c in self.fb_dtsg))
 
-            # Tìm lsd
+            # Tìm lsd & client_revision
             lsd_m = re.findall(r'\["LSD",\[\],{"token":"([^"]+)"}', res.text) or re.findall(r'name="lsd" value="([^"]+)"', res.text)
             if lsd_m:
                 self.lsd = lsd_m[0]
+            rev_m = re.search(r'"client_revision":(\d+)', res.text)
+            if rev_m:
+                self.client_rev = rev_m.group(1)
 
             if self.fb_dtsg:
                 self.is_live = True
@@ -406,6 +617,9 @@ class Facebook:
         # 2. Thử lấy từ www.facebook.com
         try:
             res_www = self.session.get("https://www.facebook.com/", headers=self.headers, timeout=15)
+            if self._check_response_checkpoint(res_www):
+                return
+
             dtsg_w = re.findall(r'\["DTSGInitialData",\[\],{"token":"([^"]+)"}', res_www.text)
             if dtsg_w:
                 self.fb_dtsg = dtsg_w[0]
@@ -421,37 +635,115 @@ class Facebook:
             lsd_w = re.findall(r'\["LSD",\[\],{"token":"([^"]+)"}', res_www.text) or re.findall(r'name="lsd" value="([^"]+)"', res_www.text)
             if lsd_w:
                 self.lsd = lsd_w[0]
+            rev_w = re.search(r'"client_revision":(\d+)', res_www.text)
+            if rev_w:
+                self.client_rev = rev_w.group(1)
+            hs_w = re.search(r'"haste_session":"([^"]+)"', res_www.text)
+            if hs_w:
+                self.haste_session = hs_w.group(1)
+            name_m = re.search(r'"NAME":"([^"]+)"', res_www.text)
+            if name_m and self.name == self.user_id:
+                try:
+                    self.name = json.loads(f'"{name_m.group(1)}"').strip() or self.name
+                except Exception:
+                    pass
         except Exception:
             pass
 
     def info(self):
-        if self.user_id:
+        if self.user_id and not self.is_checkpoint:
             try:
                 m_headers = self.headers.copy()
                 m_headers['authority'] = 'm.facebook.com'
                 m_headers['user-agent'] = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
                 res = self.session.get(f"https://m.facebook.com/{self.user_id}", headers=m_headers, timeout=15)
-                title_m = re.findall(r'<title>(.*?)</title>', res.text)
-                if title_m and "Facebook" not in title_m[0] and "Error" not in title_m[0] and "Đăng nhập" not in title_m[0]:
-                    self.name = html.unescape(title_m[0]).strip()
+                if not self._check_response_checkpoint(res):
+                    title_m = re.findall(r'<title>(.*?)</title>', res.text)
+                    if title_m and "Facebook" not in title_m[0] and "Error" not in title_m[0] and "Đăng nhập" not in title_m[0]:
+                        self.name = html.unescape(title_m[0]).strip()
             except Exception:
                 pass
-        return {"id": self.user_id, "name": self.name, "is_live": self.is_live, "has_dtsg": bool(self.fb_dtsg)}
+        return {
+            "id": self.user_id,
+            "name": self.name,
+            "is_live": self.is_live,
+            "is_checkpoint": self.is_checkpoint,
+            "checkpoint_reason": self.checkpoint_reason,
+            "has_dtsg": bool(self.fb_dtsg),
+        }
 
     def _find_page_feedback_id(self, post_id):
         try:
             res = self.session.get(f"https://www.facebook.com/{post_id}", headers=self.headers, timeout=10)
-            fids = re.findall(r'"feedback":\{"id":"([^"]+)"', res.text)
+            if self._check_response_checkpoint(res):
+                return None
+            fids = (
+                re.findall(r'"feedback":\{"id":"([^"]+)"', res.text)
+                or re.findall(r'"feedback_id":"(ZmVlZGJhY2s6[A-Za-z0-9+/=]+)"', res.text)
+                or re.findall(r'"(ZmVlZGJhY2s6[A-Za-z0-9+/=]+)"', res.text)
+            )
             if fids:
                 return fids[0]
         except Exception:
             pass
         return None
 
+    def _send_reaction(self, f_id, reac_id, clean_id, doc_id):
+        headers = self.headers.copy()
+        headers.update({
+            'content-type': 'application/x-www-form-urlencoded',
+            'x-fb-friendly-name': 'CometUFIFeedbackReactMutation',
+            'x-fb-lsd': self.lsd,
+            'origin': 'https://www.facebook.com',
+            'referer': f'https://www.facebook.com/{clean_id}',
+        })
+        payload = {
+            "av": self.user_id,
+            "__user": self.user_id,
+            "__a": "1",
+            "fb_dtsg": self.fb_dtsg,
+            "jazoest": self.jazoest,
+            "lsd": self.lsd,
+            "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": "CometUFIFeedbackReactMutation",
+            "variables": json.dumps({
+                "canUseNicknameOnComet": False,
+                "input": {
+                    "actor_id": self.user_id,
+                    "client_mutation_id": str(uuid.uuid4()),
+                    "feedback_id": f_id,
+                    "feedback_reaction": reac_id,
+                    "feedback_source": "OBJECT",
+                    "is_tracking_encrypted": True,
+                    "tracking": [],
+                    "session_id": str(uuid.uuid4())
+                },
+                "scale": 1,
+                "useDefaultActor": False,
+                "__relay_internal__pv__CometUFIReactionsEnableShortNamerelayprovider": False
+            }),
+            "server_timestamps": "true",
+            "doc_id": doc_id
+        }
+        res = self.session.post("https://www.facebook.com/api/graphql/", data=payload, headers=headers, timeout=15)
+        r_json, is_stale = self._parse_graphql_response(res)
+        if self.is_checkpoint:
+            return False, False
+        if isinstance(r_json, dict) and r_json.get("data", {}).get("feedback_react") and not r_json.get("errors"):
+            return True, False
+        if r_json is None and res.status_code == 200 and "feedback_react" in (res.text or "") and '"errors"' not in (res.text or ""):
+            return True, False
+        return False, is_stale
+
     def reaction(self, post_id, reaction_type="LIKE"):
         """
         1: LIKE, 2: LOVE, 16: CARE, 4: HAHA, 3: WOW, 7: SAD, 8: ANGRY
         """
+        self.last_error = ""
+        if self.is_checkpoint or not self.fb_dtsg:
+            self.last_error = self.checkpoint_reason or "Thiếu fb_dtsg"
+            return False
+
         reaction_map = {
             "LIKE": 1,
             "LOVE": 2,
@@ -462,140 +754,130 @@ class Facebook:
             "ANGRY": 8
         }
         reac_id = reaction_map.get(reaction_type.upper(), 1)
-        
-        # Bóc tách clean_id
         clean_id = str(post_id).split('_')[-1] if '_' in str(post_id) else str(post_id)
-        
+
         feedback_candidates = [
             base64.b64encode(f"feedback:{clean_id}".encode("utf-8")).decode("utf-8"),
         ]
         if '_' in str(post_id):
             feedback_candidates.append(base64.b64encode(f"feedback:{post_id}".encode("utf-8")).decode("utf-8"))
 
-        headers = self.headers.copy()
-        headers['content-type'] = 'application/x-www-form-urlencoded'
+        mut = "CometUFIFeedbackReactMutation"
+        doc_id = self._doc_ids.get(mut, "27646120298312844")
+        refreshed = False
 
-        if self.fb_dtsg:
-            # 1. Thử các feedback_id đã encode
-            for f_id in feedback_candidates:
-                try:
-                    payload = {
-                        "av": self.user_id,
-                        "__user": self.user_id,
-                        "__a": "1",
-                        "fb_dtsg": self.fb_dtsg,
-                        "jazoest": self.jazoest,
-                        "fb_api_caller_class": "RelayModern",
-                        "fb_api_req_friendly_name": "CometUFIFeedbackReactMutation",
-                        "variables": json.dumps({
-                            "input": {
-                                "actor_id": self.user_id,
-                                "client_mutation_id": str(uuid.uuid4()),
-                                "feedback_id": f_id,
-                                "feedback_reaction": reac_id,
-                                "feedback_source": "OBJECT",
-                                "is_tracking_encrypted": True,
-                                "tracking": [],
-                                "session_id": str(uuid.uuid4())
-                            },
-                            "useDefaultActor": False
-                        }),
-                        "doc_id": "27646120298312844"
-                    }
-                    res = self.session.post("https://www.facebook.com/api/graphql/", data=payload, headers=headers, timeout=15)
-                    if res.status_code == 200:
-                        try:
-                            res_json = res.json()
-                            if "data" in res_json and res_json.get("data", {}).get("feedback_react"):
-                                return True
-                        except Exception:
-                            if "feedback_react" in res.text:
-                                return True
-                except Exception:
-                    pass
+        # 1. Thử các feedback_id đã encode
+        for f_id in feedback_candidates:
+            try:
+                ok, is_stale = self._send_reaction(f_id, reac_id, clean_id, doc_id)
+                if ok:
+                    return True
+                if self.is_checkpoint:
+                    return False
+                if is_stale and not refreshed:
+                    refreshed = True
+                    new_doc = self._refresh_doc_id(mut, f"https://www.facebook.com/{clean_id}") or self._refresh_doc_id(mut)
+                    if new_doc and new_doc != doc_id:
+                        doc_id = new_doc
+                        ok_r, _ = self._send_reaction(f_id, reac_id, clean_id, doc_id)
+                        if ok_r:
+                            return True
+                        if self.is_checkpoint:
+                            return False
+            except Exception as e:
+                self.last_error = str(e)
 
-            # 2. Dự phòng: Quét feedback_id trực tiếp từ bài viết trên Facebook
-            page_fid = self._find_page_feedback_id(clean_id)
-            if page_fid and page_fid not in feedback_candidates:
-                try:
-                    payload = {
-                        "av": self.user_id,
-                        "__user": self.user_id,
-                        "__a": "1",
-                        "fb_dtsg": self.fb_dtsg,
-                        "jazoest": self.jazoest,
-                        "fb_api_caller_class": "RelayModern",
-                        "fb_api_req_friendly_name": "CometUFIFeedbackReactMutation",
-                        "variables": json.dumps({
-                            "input": {
-                                "actor_id": self.user_id,
-                                "client_mutation_id": str(uuid.uuid4()),
-                                "feedback_id": page_fid,
-                                "feedback_reaction": reac_id,
-                                "feedback_source": "OBJECT",
-                                "is_tracking_encrypted": True,
-                                "tracking": [],
-                                "session_id": str(uuid.uuid4())
-                            },
-                            "useDefaultActor": False
-                        }),
-                        "doc_id": "27646120298312844"
-                    }
-                    res = self.session.post("https://www.facebook.com/api/graphql/", data=payload, headers=headers, timeout=15)
-                    if res.status_code == 200 and "feedback_react" in res.text:
-                        return True
-                except Exception:
-                    pass
+        # 2. Dự phòng: Quét feedback_id trực tiếp từ bài viết trên Facebook
+        page_fid = self._find_page_feedback_id(clean_id)
+        if page_fid and page_fid not in feedback_candidates and not self.is_checkpoint:
+            try:
+                ok, is_stale = self._send_reaction(page_fid, reac_id, clean_id, doc_id)
+                if ok:
+                    return True
+                if is_stale and not refreshed:
+                    new_doc = self._refresh_doc_id(mut, f"https://www.facebook.com/{clean_id}")
+                    if new_doc and new_doc != doc_id:
+                        ok_r, _ = self._send_reaction(page_fid, reac_id, clean_id, new_doc)
+                        if ok_r:
+                            return True
+            except Exception as e:
+                self.last_error = str(e)
 
         return False
 
     def reactioncmt(self, cmt_id, reaction_type="LIKE"):
         return self.reaction(cmt_id, reaction_type)
 
+    def _send_follow(self, clean_target, doc_id):
+        payload = {
+            "av": self.user_id,
+            "__user": self.user_id,
+            "fb_dtsg": self.fb_dtsg,
+            "jazoest": self.jazoest,
+            "lsd": getattr(self, "lsd", ""),
+            "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": "CometUserFollowMutation",
+            "variables": json.dumps({
+                "action_render_location": "WWW_COMET_FRIEND_MENU",
+                "input": {
+                    "subscribe_location": "PROFILE",
+                    "subscribee_id": clean_target,
+                    "actor_id": self.user_id,
+                    "client_mutation_id": str(uuid.uuid4())
+                },
+                "scale": 1.5
+            }),
+            "server_timestamps": "true",
+            "doc_id": doc_id
+        }
+        headers = self.headers.copy()
+        headers.update({
+            'content-type': 'application/x-www-form-urlencoded',
+            'x-fb-friendly-name': 'CometUserFollowMutation',
+            'x-fb-lsd': self.lsd,
+            'origin': 'https://www.facebook.com',
+            'referer': f'https://www.facebook.com/{clean_target}',
+        })
+        res = self.session.post("https://www.facebook.com/api/graphql/", data=payload, headers=headers, timeout=15)
+        r_json, is_stale = self._parse_graphql_response(res)
+        if self.is_checkpoint:
+            return False, False
+        if isinstance(r_json, dict) and r_json.get("data", {}).get("actor_subscribe") and not r_json.get("errors"):
+            return True, False
+        if r_json is None and res.status_code == 200 and "actor_subscribe" in (res.text or "") and '"errors":' not in (res.text or ""):
+            return True, False
+        return False, is_stale
+
     def follow(self, target_id):
+        self.last_error = ""
+        if self.is_checkpoint or not self.fb_dtsg:
+            self.last_error = self.checkpoint_reason or "Thiếu fb_dtsg"
+            return False
+
         clean_target = str(target_id).split('_')[-1] if '_' in str(target_id) else str(target_id)
-        
+        mut = "CometUserFollowMutation"
+        doc_id = self._doc_ids.get(mut, "4451435638222552")
+
         # Cách 1: GraphQL CometUserFollowMutation (Hỗ trợ theo dõi cả User cá nhân lẫn Page Profile Plus)
-        if self.fb_dtsg:
-            try:
-                payload = {
-                    "av": self.user_id,
-                    "__user": self.user_id,
-                    "fb_dtsg": self.fb_dtsg,
-                    "jazoest": self.jazoest,
-                    "lsd": getattr(self, "lsd", ""),
-                    "fb_api_caller_class": "RelayModern",
-                    "fb_api_req_friendly_name": "CometUserFollowMutation",
-                    "variables": json.dumps({
-                        "input": {
-                            "subscribe_location": "PROFILE",
-                            "subscribee_id": clean_target,
-                            "actor_id": self.user_id,
-                            "client_mutation_id": str(uuid.uuid4())
-                        },
-                        "scale": 1.5
-                    }),
-                    "server_timestamps": "true",
-                    "doc_id": "4451435638222552"
-                }
-                headers = self.headers.copy()
-                headers['content-type'] = 'application/x-www-form-urlencoded'
-                headers['x-fb-friendly-name'] = 'CometUserFollowMutation'
-                res = self.session.post("https://www.facebook.com/api/graphql/", data=payload, headers=headers, timeout=15)
-                if res.status_code == 200:
-                    try:
-                        res_json = res.json()
-                        sub_data = res_json.get("data", {}).get("actor_subscribe", {})
-                        if sub_data and "errors" not in res_json:
-                            return True
-                    except Exception:
-                        if "actor_subscribe" in res.text and '"errors":' not in res.text:
-                            return True
-            except Exception:
-                pass
+        try:
+            ok, is_stale = self._send_follow(clean_target, doc_id)
+            if ok:
+                return True
+            if self.is_checkpoint:
+                return False
+            if is_stale:
+                new_doc = self._refresh_doc_id(mut, f"https://www.facebook.com/{clean_target}") or self._refresh_doc_id(mut)
+                if new_doc and new_doc != doc_id:
+                    ok_r, _ = self._send_follow(clean_target, new_doc)
+                    if ok_r:
+                        return True
+                    if self.is_checkpoint:
+                        return False
+        except Exception as e:
+            self.last_error = str(e)
 
         # Cách 2: Ajax follow profile fallback (dành cho các dạng profile đặc thù)
-        if self.fb_dtsg:
+        if not self.is_checkpoint:
             try:
                 url_ajax = "https://www.facebook.com/ajax/follow/follow_profile.php"
                 data_ajax = {
@@ -611,10 +893,13 @@ class Facebook:
                 headers['origin'] = 'https://www.facebook.com'
                 headers['referer'] = f'https://www.facebook.com/{clean_target}'
                 res = self.session.post(url_ajax, data=data_ajax, headers=headers, timeout=15)
-                if res.status_code == 200 and ('"__ar":1' in res.text and '"payload":null' not in res.text):
+                if self._check_response_checkpoint(res):
+                    return False
+                if res.status_code == 200 and ('"__ar":1' in res.text and '"payload":null' not in res.text and '"error":' not in res.text):
                     return True
-            except Exception:
-                pass
+            except Exception as e:
+                if not self.last_error:
+                    self.last_error = str(e)
 
         return False
 
@@ -622,87 +907,108 @@ class Facebook:
         clean_page = str(page_id).split('_')[-1] if '_' in str(page_id) else str(page_id)
         return self.follow(clean_page)
 
+    def _send_comment(self, f_id, clean_msg, clean_id, doc_id):
+        headers = self.headers.copy()
+        headers.update({
+            'content-type': 'application/x-www-form-urlencoded',
+            'x-fb-friendly-name': 'useCometUFICreateCommentMutation',
+            'x-fb-lsd': self.lsd,
+            'origin': 'https://www.facebook.com',
+            'referer': f'https://www.facebook.com/{clean_id}',
+        })
+        payload = {
+            "av": self.user_id,
+            "__user": self.user_id,
+            "__a": "1",
+            "fb_dtsg": self.fb_dtsg,
+            "jazoest": self.jazoest,
+            "lsd": self.lsd,
+            "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": "useCometUFICreateCommentMutation",
+            "variables": json.dumps({
+                "input": {
+                    "client_mutation_id": str(uuid.uuid4()),
+                    "actor_id": self.user_id,
+                    "feedback_id": f_id,
+                    "message": {"text": clean_msg}
+                }
+            }),
+            "doc_id": doc_id
+        }
+        res = self.session.post("https://www.facebook.com/api/graphql/", data=payload, headers=headers, timeout=15)
+        r_json, is_stale = self._parse_graphql_response(res)
+        if self.is_checkpoint:
+            return False, False
+        if isinstance(r_json, dict) and r_json.get("data") and not r_json.get("errors"):
+            return True, False
+        if r_json is None and res.status_code == 200 and ("comment_create" in (res.text or "")) and '"errors"' not in (res.text or ""):
+            return True, False
+        return False, is_stale
+
     def comment(self, post_id, message):
+        self.last_error = ""
+        if self.is_checkpoint or not self.fb_dtsg:
+            self.last_error = self.checkpoint_reason or "Thiếu fb_dtsg"
+            return False
+
         clean_id = str(post_id).split('_')[-1] if '_' in str(post_id) else str(post_id)
         # Làm sạch comment tránh bị định dạng ["..."] hoặc unicode escape
         clean_msg = clean_comment_text(message)
 
-        if self.fb_dtsg:
-            feedback_candidates = [
-                base64.b64encode(f"feedback:{clean_id}".encode("utf-8")).decode("utf-8")
-            ]
-            if '_' in str(post_id):
-                feedback_candidates.append(base64.b64encode(f"feedback:{post_id}".encode("utf-8")).decode("utf-8"))
+        feedback_candidates = [
+            base64.b64encode(f"feedback:{clean_id}".encode("utf-8")).decode("utf-8")
+        ]
+        if '_' in str(post_id):
+            feedback_candidates.append(base64.b64encode(f"feedback:{post_id}".encode("utf-8")).decode("utf-8"))
 
-            headers = self.headers.copy()
-            headers['content-type'] = 'application/x-www-form-urlencoded'
+        mut = "useCometUFICreateCommentMutation"
+        doc_id = self._doc_ids.get(mut, "40023273857271114")
+        refreshed = False
 
-            for f_id in feedback_candidates:
-                try:
-                    payload = {
-                        "av": self.user_id,
-                        "__user": self.user_id,
-                        "__a": "1",
-                        "fb_dtsg": self.fb_dtsg,
-                        "jazoest": self.jazoest,
-                        "fb_api_caller_class": "RelayModern",
-                        "fb_api_req_friendly_name": "useCometUFICreateCommentMutation",
-                        "variables": json.dumps({
-                            "input": {
-                                "client_mutation_id": str(uuid.uuid4()),
-                                "actor_id": self.user_id,
-                                "feedback_id": f_id,
-                                "message": {"text": clean_msg}
-                            }
-                        }),
-                        "doc_id": "40023273857271114"
-                    }
-                    res = self.session.post("https://www.facebook.com/api/graphql/", data=payload, headers=headers, timeout=15)
-                    if res.status_code == 200:
-                        try:
-                            r_data = res.json()
-                            if "data" in r_data and not r_data.get("errors"):
-                                return True
-                        except Exception:
-                            if "feedback" in res.text or "comment" in res.text:
-                                return True
-                except Exception:
-                    pass
+        for f_id in feedback_candidates:
+            try:
+                ok, is_stale = self._send_comment(f_id, clean_msg, clean_id, doc_id)
+                if ok:
+                    return True
+                if self.is_checkpoint:
+                    return False
+                if is_stale and not refreshed:
+                    refreshed = True
+                    new_doc = self._refresh_doc_id(mut, f"https://www.facebook.com/{clean_id}") or self._refresh_doc_id(mut)
+                    if new_doc and new_doc != doc_id:
+                        doc_id = new_doc
+                        ok_r, _ = self._send_comment(f_id, clean_msg, clean_id, doc_id)
+                        if ok_r:
+                            return True
+                        if self.is_checkpoint:
+                            return False
+            except Exception as e:
+                self.last_error = str(e)
 
-            # Dự phòng: Quét feedback_id trực tiếp từ bài viết trên Facebook
-            page_fid = self._find_page_feedback_id(clean_id)
-            if page_fid and page_fid not in feedback_candidates:
-                try:
-                    payload = {
-                        "av": self.user_id,
-                        "__user": self.user_id,
-                        "__a": "1",
-                        "fb_dtsg": self.fb_dtsg,
-                        "jazoest": self.jazoest,
-                        "fb_api_caller_class": "RelayModern",
-                        "fb_api_req_friendly_name": "useCometUFICreateCommentMutation",
-                        "variables": json.dumps({
-                            "input": {
-                                "client_mutation_id": str(uuid.uuid4()),
-                                "actor_id": self.user_id,
-                                "feedback_id": page_fid,
-                                "message": {"text": clean_msg}
-                            }
-                        }),
-                        "doc_id": "40023273857271114"
-                    }
-                    res = self.session.post("https://www.facebook.com/api/graphql/", data=payload, headers=headers, timeout=15)
-                    if res.status_code == 200 and ("comment" in res.text or "feedback" in res.text):
-                        return True
-                except Exception:
-                    pass
+        # Dự phòng: Quét feedback_id trực tiếp từ bài viết trên Facebook
+        page_fid = self._find_page_feedback_id(clean_id)
+        if page_fid and page_fid not in feedback_candidates and not self.is_checkpoint:
+            try:
+                ok, is_stale = self._send_comment(page_fid, clean_msg, clean_id, doc_id)
+                if ok:
+                    return True
+                if is_stale and not refreshed:
+                    new_doc = self._refresh_doc_id(mut, f"https://www.facebook.com/{clean_id}")
+                    if new_doc and new_doc != doc_id:
+                        ok_r, _ = self._send_comment(page_fid, clean_msg, clean_id, new_doc)
+                        if ok_r:
+                            return True
+            except Exception as e:
+                self.last_error = str(e)
 
         return False
 
     def share(self, post_id):
-        if not self.fb_dtsg:
+        self.last_error = ""
+        if self.is_checkpoint or not self.fb_dtsg:
+            self.last_error = self.checkpoint_reason or "Thiếu fb_dtsg"
             return False
-            
+
         session_id = str(uuid.uuid4())
         idempotence_token = f"{uuid.uuid4()}_FEED"
         share_scrape_data = f'{{"share_type":22,"share_params":[{post_id}]}}'
@@ -791,39 +1097,69 @@ class Facebook:
         headers.update({
             "content-type": "application/x-www-form-urlencoded",
             "x-fb-friendly-name": "ComposerStoryCreateMutation",
+            "x-fb-lsd": self.lsd,
             "x-asbd-id": "359341",
+            "origin": "https://www.facebook.com",
+            "referer": "https://www.facebook.com/",
         })
 
-        for doc_id in ["26264075519853494", "25890641460638978"]:
+        mut = "ComposerStoryCreateMutation"
+        primary_doc = self._doc_ids.get(mut, "26264075519853494")
+        doc_candidates = list(dict.fromkeys([primary_doc, "26264075519853494", "25890641460638978"]))
+        any_stale = False
+
+        def _try_share(d_id):
+            data = {
+                "av": self.user_id,
+                "__user": self.user_id,
+                "__a": "1",
+                "dpr": "1",
+                "__ccg": "EXCELLENT",
+                "__rev": self.client_rev,
+                "fb_dtsg": self.fb_dtsg,
+                "jazoest": self.jazoest,
+                "lsd": self.lsd,
+                "fb_api_caller_class": "RelayModern",
+                "fb_api_req_friendly_name": mut,
+                "variables": json.dumps(variables),
+                "server_timestamps": "true",
+                "doc_id": d_id,
+            }
+            res = self.session.post("https://www.facebook.com/api/graphql/", headers=headers, data=data, timeout=15)
+            r_json, is_stale = self._parse_graphql_response(res)
+            if self.is_checkpoint:
+                return False, False
+            text = res.text or ""
+            if isinstance(r_json, dict) and r_json.get("data") and not r_json.get("errors"):
+                return True, False
+            if res.status_code == 200 and '"errors"' not in text and ("story_create" in text or "legacy_story_hideable_id" in text or '"id":"Uzpf' in text):
+                return True, False
+            return False, is_stale
+
+        for doc_id in doc_candidates:
             try:
-                data = {
-                    "av": self.user_id,
-                    "__user": self.user_id,
-                    "__a": "1",
-                    "__hs": "20506.HCSV2:comet_pkg.2.1...0",
-                    "dpr": "1",
-                    "__ccg": "EXCELLENT",
-                    "__rev": "1033852585",
-                    "fb_dtsg": self.fb_dtsg,
-                    "jazoest": self.jazoest,
-                    "fb_api_caller_class": "RelayModern",
-                    "fb_api_req_friendly_name": "ComposerStoryCreateMutation",
-                    "variables": json.dumps(variables),
-                    "server_timestamps": "true",
-                    "doc_id": doc_id,
-                }
-                res = self.session.post("https://www.facebook.com/api/graphql/", headers=headers, data=data, timeout=15)
-                if res.status_code == 200:
-                    if "story_create" in res.text or "legacy_story_hideable_id" in res.text or '"id":"Uzpf' in res.text:
+                ok, is_stale = _try_share(doc_id)
+                if ok:
+                    return True
+                if self.is_checkpoint:
+                    return False
+                if is_stale:
+                    any_stale = True
+                elif self.last_error:
+                    # Lỗi nghiệp vụ từ Facebook (bị chặn share, bài không cho share...) -> dừng ngay
+                    return False
+            except Exception as e:
+                self.last_error = str(e)
+
+        if any_stale and not self.is_checkpoint:
+            new_doc = self._refresh_doc_id(mut, "https://www.facebook.com/")
+            if new_doc and new_doc not in doc_candidates:
+                try:
+                    ok_r, _ = _try_share(new_doc)
+                    if ok_r:
                         return True
-                    try:
-                        r_json = res.json()
-                        if "data" in r_json and r_json.get("data") and not r_json.get("errors"):
-                            return True
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+                except Exception as e:
+                    self.last_error = str(e)
         return False
 
     def _resolve_group_id(self, group_id):
@@ -847,23 +1183,7 @@ class Facebook:
 
     def _refresh_group_join_doc_id(self, group_id):
         """Tự động cập nhật doc_id mới nhất của GroupCometJoinForumMutation nếu Facebook đổi phiên bản."""
-        try:
-            res = self.session.get(f"https://www.facebook.com/groups/{group_id}/", headers=self.headers, timeout=15)
-            m = re.search(r'"rds":\{"m":\[[^\]]*"GroupCometJoinForumMutation"[^\]]*\],"r":\[([^\]]+)\]', res.text)
-            keys = re.findall(r'"([^"]+)"', m.group(1)) if m else []
-            for k in keys:
-                um = re.search(r'"' + re.escape(k) + r'":\{"type":"js","src":"([^"]+)"', res.text)
-                if not um:
-                    continue
-                js_url = um.group(1).replace('\\/', '/')
-                jr = self.session.get(js_url, timeout=10)
-                dm = re.search(r'GroupCometJoinForumMutation_facebookRelayOperation[^;]*?exports="(\d+)"', jr.text)
-                if dm:
-                    self._group_join_doc_id = dm.group(1)
-                    return self._group_join_doc_id
-        except Exception:
-            pass
-        return None
+        return self._refresh_doc_id("GroupCometJoinForumMutation", f"https://www.facebook.com/groups/{group_id}/")
 
     def _send_group_join(self, gid, doc_id):
         variables = {
@@ -912,6 +1232,9 @@ class Facebook:
             "referer": f"https://www.facebook.com/groups/{gid}/",
         })
         res = self.session.post("https://www.facebook.com/api/graphql/", data=payload, headers=headers, timeout=15)
+        r_json, is_stale = self._parse_graphql_response(res)
+        if self.is_checkpoint:
+            return False
         if res.status_code != 200:
             return None
 
@@ -923,30 +1246,17 @@ class Facebook:
         if join_states and all(st in ("CAN_JOIN", "CANNOT_JOIN") for st in join_states):
             return False
 
-        # Kiểm tra JSON dòng đầu nếu không có field viewer_join_state
-        try:
-            first_line = text.lstrip("for (;;);").splitlines()[0]
-            r_json = json.loads(first_line)
+        if isinstance(r_json, dict):
             if r_json.get("errors"):
-                err0 = r_json["errors"][0] if isinstance(r_json["errors"], list) and r_json["errors"] else {}
-                summary = str(err0.get("summary") or "").strip()
-                desc = str(err0.get("description") or err0.get("message") or "").strip()
-                self.last_error = f"{summary} - {desc}".strip(" -")
-                msg_lower = str(err0.get("message") or "").lower()
-                # Chỉ trả None để tự refresh doc_id khi lỗi liên quan đến query/doc_id
-                if any(k in msg_lower for k in ("query", "doc_id", "persisted", "not found")):
-                    return None
-                return False
+                return None if is_stale else False
             if r_json.get("data", {}).get("group_request_to_join"):
                 return True
-        except Exception:
-            pass
         return None
 
     def group(self, group_id):
         self.last_error = ""
-        if not self.fb_dtsg:
-            self.last_error = "Thiếu fb_dtsg"
+        if self.is_checkpoint or not self.fb_dtsg:
+            self.last_error = self.checkpoint_reason or "Thiếu fb_dtsg"
             return False
 
         clean_gid = self._resolve_group_id(group_id)
@@ -1565,13 +1875,23 @@ def main():
     print(f"{LUC}[✓] Đăng nhập TTC thành công: {BOLD}{acc_ttc.get('user')}{RESET} | {VANG}Số dư: {acc_ttc.get('xu')} Xu{RESET}")
     print(thanhngang)
 
-    # 1. Quản lý Proxy
+    # 1. Quản lý Proxy (tự lọc proxy sống/chết trước khi chạy)
     use_proxy = input(f"{VANG}[?] Bạn có muốn sử dụng Proxy không? (y/n, mặc định n): {RESET}").strip().lower()
     list_proxy = []
     if use_proxy == 'y':
         proxy_file = input(f"{VANG}[?] Nhập tên file proxy (mặc định: proxy.txt): {RESET}").strip() or "proxy.txt"
-        list_proxy = load_proxies(proxy_file)
-        print(f"{LUC}[✓] Đã tải {len(list_proxy)} proxy từ {proxy_file}{RESET}")
+        raw_proxies = load_proxies(proxy_file)
+        print(f"{THANH}[*] Đã đọc {len(raw_proxies)} proxy từ {proxy_file}.{RESET}")
+        if raw_proxies:
+            with LiveSpinner(f"Đang kiểm tra trạng thái {len(raw_proxies)} proxy...", track_hotkey=False):
+                list_proxy, dead_count = filter_live_proxies(raw_proxies)
+            if list_proxy:
+                print(f"{LUC}[✓] Proxy LIVE: {len(list_proxy)}/{len(raw_proxies)} (đã loại {dead_count} proxy chết){RESET}")
+            else:
+                print(f"{DO}[!] Tất cả {len(raw_proxies)} proxy đều không kết nối được (Dead)!{RESET}")
+                cont = input(f"{VANG}[?] Tiếp tục chạy không dùng Proxy? (y/n, mặc định y): {RESET}").strip().lower()
+                if cont == 'n':
+                    return
     print(thanhngang)
 
     # 2. Quản lý danh sách Cookie Facebook (Hỗ trợ nhập tay hoặc file cookie_fb.txt)
@@ -1621,6 +1941,8 @@ def main():
 
         if not has_xs:
             print(f"  {DO}[{idx}] THIẾU 'xs=': Cookie bị thiếu Session Secret Token! Hãy lấy đầy đủ Cookie trong F12 -> Application -> Cookies.{RESET}")
+        elif info.get("is_checkpoint"):
+            print(f"  {DO}[{idx}] CHECKPOINT / HẾT PHIÊN: {info.get('name')} (ID: {info.get('id')}) | {info.get('checkpoint_reason')}{RESET}")
         elif info.get("has_dtsg"):
             print(f"  {LUC}[{idx}] LIVE: {info.get('name')} (ID: {info.get('id')}) | DTSG: OK{RESET}")
             list_fb.append(fb_obj)
@@ -1664,6 +1986,29 @@ def main():
     task_fail = {}
     task_cooldown = {}
 
+    # Bộ nhớ chống làm trùng job đã làm / đã lỗi trong phiên (giới hạn 2000 mục tránh tốn RAM)
+    MAX_SEEN_JOBS = 2000
+    seen_jobs = {}
+
+    def _job_seen_keys(fb_uid, job_key, job_obj):
+        pid = str(job_obj.get("idpost") or job_obj.get("id") or "").strip()
+        tid = extract_post_id(job_obj) or pid
+        keys = []
+        if pid:
+            keys.append((fb_uid, job_key, pid))
+        if tid and tid != pid:
+            keys.append((fb_uid, job_key, tid))
+        return keys
+
+    def is_job_seen(fb_uid, job_key, job_obj):
+        return any(k in seen_jobs for k in _job_seen_keys(fb_uid, job_key, job_obj))
+
+    def mark_job_seen(fb_uid, job_key, job_obj):
+        for k in _job_seen_keys(fb_uid, job_key, job_obj):
+            seen_jobs[k] = True
+            if len(seen_jobs) > MAX_SEEN_JOBS:
+                seen_jobs.pop(next(iter(seen_jobs)))
+
     def task_available(cfg):
         return time.time() >= task_cooldown.get(cfg["key"], 0)
 
@@ -1702,6 +2047,10 @@ def main():
 
     while True:
         try:
+            if not list_fb:
+                print(f"\n{DO}[!] Không còn nick Facebook nào hoạt động. Dừng tool an toàn!{RESET}")
+                break
+            fb_index %= len(list_fb)
             current_fb = list_fb[fb_index]
             
             # Cấu hình nick FB lên TTC khi mới bắt đầu hoặc khi đổi nick
@@ -1768,10 +2117,15 @@ def main():
                 if not jobs:
                     continue
 
+                # Lọc bỏ các job đã từng làm / đã lỗi trong phiên (chống làm trùng)
+                fresh_jobs = [j for j in jobs if not is_job_seen(current_fb.user_id, cfg["key"], j)]
+                if not fresh_jobs:
+                    continue
+
                 found_any_job = True
                 if is_fallback:
-                    print(f"{LUC}[→] Tìm thấy {len(jobs)} job ở nhiệm vụ {BOLD}{cfg['name']}{RESET}{LUC}, chuyển sang làm...{RESET}")
-                for job in jobs:
+                    print(f"{LUC}[→] Tìm thấy {len(fresh_jobs)} job mới ở nhiệm vụ {BOLD}{cfg['name']}{RESET}{LUC}, chuyển sang làm...{RESET}")
+                for job in fresh_jobs:
                     switch_task = False
                     hk = poll_hotkey()
                     if hk:
@@ -1791,6 +2145,9 @@ def main():
                     now_str = datetime.now().strftime("%H:%M:%S")
                     short_name = (current_fb.name[:16] + "..") if len(current_fb.name) > 18 else current_fb.name
                     queued_act = None
+
+                    # Đánh dấu job đã xử lý để tránh làm trùng nếu TTC trả lại
+                    mark_job_seen(current_fb.user_id, cfg["key"], job)
 
                     # Thực hiện nhiệm vụ trên Facebook với spinner xoay mượt
                     with LiveSpinner(f"Đang làm [{cfg['key']}] ID {short_id}...", clear_on_exit=False) as sp:
@@ -1835,6 +2192,25 @@ def main():
                         print(f"{DO}{stt_total:^5}{RESET} | {TRANG}{now_str:^8}{RESET} | {THANH}{short_name:^18}{RESET} | {VANG}{cfg['key']:^10}{RESET} | {TRANG}{short_id:^16}{RESET} | {DO}{'FB FAILED':^12}{RESET} | {DO}{'-':^10}{RESET} | {VANG}{xu_total_str:^10}{RESET}")
                         if getattr(current_fb, "last_error", ""):
                             print(f"      {VANG}↳ Facebook: {current_fb.last_error}{RESET}")
+
+                        # Tự phát hiện nick bị Checkpoint / hết phiên giữa lúc chạy -> loại khỏi vòng xoay
+                        if getattr(current_fb, "is_checkpoint", False):
+                            reason = getattr(current_fb, "checkpoint_reason", "") or current_fb.last_error or "Checkpoint / hết phiên"
+                            print(f"\n{DO}[!] PHÁT HIỆN CHECKPOINT / HẾT PHIÊN: {current_fb.name} ({current_fb.user_id}) — {reason}{RESET}")
+                            list_fb.pop(fb_index)
+                            jobs_done_current_acc = 0
+                            fail_streak = 0
+                            configured_fb_id = None
+                            task_fail.clear()
+                            task_cooldown.clear()
+                            if not list_fb:
+                                print(f"{DO}[!] Đã hết nick Facebook sống trong danh sách. Dừng tool an toàn!{RESET}")
+                                should_exit = True
+                            else:
+                                fb_index %= len(list_fb)
+                                print(f"{LUC}[→] Đã loại nick chết, tự chuyển sang: {list_fb[fb_index].name} (còn {len(list_fb)} nick live){RESET}\n")
+                                need_restart_loop = True
+                            break
 
                     # Nhiệm vụ bị lỗi -> đếm lỗi theo loại, lỗi liên tiếp thì tạm khóa loại này và chuyển nhiệm vụ khác
                     if switch_task and auto_switch:
