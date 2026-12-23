@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>khoiYi TTC 3D Studio — Bảng Điều Khiển</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Real-time 3D Perspective Cyber-Grid, Floating Polyhedra & Particle Backdrop -->
+  <canvas id="bg3d" class="bg-canvas" aria-hidden="true"></canvas>
+  <div class="ambient-orbs" aria-hidden="true">
+    <span class="orb orb-1"></span>
+    <span class="orb orb-2"></span>
+    <span class="orb orb-3"></span>
+  </div>
+
+  <div class="app-shell">
+    <!-- Top 3D Glass Operations Bar -->
+    <header class="topbar glass-panel">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <div class="brand-logo-ring"></div>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <span class="brand-title">khoiYi TTC Studio</span>
+            <span class="version-tag mono">3D PRO</span>
+          </div>
+          <span class="brand-sub">Spatial Automation Ops Dashboard · v3</span>
+        </div>
+        <span id="statusPill" class="status-pill status-idle">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="statusLabel">Sẵn sàng</span>
+        </span>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btnToggleFx" class="btn-fx active" type="button" title="Bật/tắt hiệu ứng 3D nền & nghiêng thẻ" aria-pressed="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+            <path d="M2 17l10 5 10-5"></path>
+            <path d="M2 12l10 5 10-5"></path>
+          </svg>
+          <span id="fxLabel">3D FX</span>
+        </button>
+
+        <div id="ttcBadge" class="account-pill" title="Tài khoản TuongTacCheo hiện tại">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
+            <circle cx="12" cy="7" r="4"></circle>
+          </svg>
+          <span id="ttcUserTop">Chưa đăng nhập TTC</span>
+        </div>
+
+        <div class="control-group">
+          <button id="btnStart" class="btn btn-primary btn-3d" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+            <span>Bắt đầu</span>
+          </button>
+          <button id="btnPause" class="btn btn-secondary btn-3d" type="button" disabled>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
+            <span id="btnPauseText">Tạm dừng</span>
+          </button>
+          <button id="btnStop" class="btn btn-danger btn-3d" type="button" disabled>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"></rect></svg>
+            <span>Dừng</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 3D Tilt Glass KPI Strip -->
+    <section class="kpi-grid" aria-label="Thống kê phiên chạy">
+      <div id="kpiXuCard" class="kpi-card glass-panel tilt-card accent-green" data-tilt>
+        <div class="tilt-glare" aria-hidden="true"></div>
+        <div class="kpi-inner">
+          <div class="kpi-head">
+            <span class="kpi-label">Số dư TuongTacCheo</span>
+            <span class="kpi-icon kpi-icon-green" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"></circle><path d="M14.5 9a2.5 2.5 0 0 0-5 0c0 2 5 2 5 4a2.5 2.5 0 0 1-5 0"></path><line x1="12" y1="6" x2="12" y2="18"></line></svg>
+            </span>
+          </div>
+          <div class="kpi-value mono pop-target" id="kpiXu">0</div>
+          <div class="kpi-sub">Phiên này: <strong class="text-green mono" id="kpiSessionXu">+0 Xu</strong></div>
+        </div>
+        <div id="coinFloatLayer" class="coin-float-layer" aria-hidden="true"></div>
+      </div>
+
+      <div class="kpi-card glass-panel tilt-card accent-cyan" data-tilt>
+        <div class="tilt-glare" aria-hidden="true"></div>
+        <div class="kpi-inner">
+          <div class="kpi-head">
+            <span class="kpi-label">Nhiệm vụ (OK / Lỗi)</span>
+            <span class="kpi-icon kpi-icon-cyan" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"></polyline></svg>
+            </span>
+          </div>
+          <div class="kpi-value mono">
+            <span class="text-green" id="kpiSuccess">0</span>
+            <span class="kpi-sep">/</span>
+            <span class="text-danger" id="kpiFailed">0</span>
+          </div>
+          <div class="kpi-sub">Tỷ lệ thành công: <strong class="mono text-cyan" id="kpiRate">0%</strong></div>
+        </div>
+      </div>
+
+      <div class="kpi-card glass-panel tilt-card accent-amber" data-tilt>
+        <div class="tilt-glare" aria-hidden="true"></div>
+        <div class="kpi-inner">
+          <div class="kpi-head">
+            <span class="kpi-label">Tốc độ &amp; Thời gian</span>
+            <span class="kpi-icon kpi-icon-amber" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15 15"></polyline></svg>
+            </span>
+          </div>
+          <div class="kpi-value mono" id="kpiSpeed">0 <span class="kpi-unit">xu/giờ</span></div>
+          <div class="kpi-sub">Thời gian chạy: <strong class="mono" id="kpiElapsed">00:00:00</strong></div>
+        </div>
+      </div>
+
+      <div class="kpi-card glass-panel tilt-card accent-indigo" data-tilt>
+        <div class="tilt-glare" aria-hidden="true"></div>
+        <div class="kpi-inner">
+          <div class="kpi-head">
+            <span class="kpi-label">Nick Facebook đang chạy</span>
+            <span class="kpi-icon kpi-icon-blue" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+            </span>
+          </div>
+          <div class="kpi-value kpi-nick" id="kpiActiveNick">Chưa nạp Cookie</div>
+          <div class="kpi-sub" id="kpiNickSummary">0 LIVE · 0 Checkpoint</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3D Holographic Core + 60 FPS Neon Telemetry Strip -->
+    <section id="telemetryBar" class="telemetry-bar glass-panel" aria-live="polite">
+      <div class="telemetry-core-wrap" aria-hidden="true">
+        <canvas id="core3d" width="54" height="54"></canvas>
+      </div>
+      <div class="telemetry-body">
+        <div class="telemetry-top">
+          <div class="telemetry-phase">
+            <span id="phaseSpinner" class="mini-spinner hidden" aria-hidden="true"></span>
+            <span id="phaseText">Sẵn sàng — chọn tài khoản TTC, nạp Cookie Facebook và bấm Bắt đầu.</span>
+          </div>
+          <div id="countdownTimer" class="telemetry-timer mono"></div>
+        </div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="progressFill" class="progress-fill">
+            <span class="progress-head" aria-hidden="true"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main 2-Column Spatial Workspace -->
+    <main class="workspace">
+      <!-- Left Controls Column -->
+      <aside class="sidebar">
+        <!-- Live Task Selector Card -->
+        <section class="card glass-panel">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Nhiệm vụ đang chạy</h2>
+              <p class="card-desc">Bấm chọn trực tiếp — áp dụng ngay không cần dừng tool</p>
+            </div>
+            <div class="card-head-actions">
+              <button id="btnSelectAllJobs" class="btn-chip" type="button">Tất cả</button>
+              <button id="btnSelectDefaultJobs" class="btn-chip" type="button">Mặc định</button>
+            </div>
+          </div>
+
+          <div id="jobsGrid" class="jobs-grid"></div>
+
+          <label class="toggle-row" for="toggleAutoSwitch">
+            <div class="toggle-copy">
+              <span class="toggle-title">Tự đổi nhiệm vụ khi hết job / lỗi</span>
+              <span class="toggle-hint">Lỗi 2 lần liên tiếp sẽ tạm khóa loại đó 5 phút</span>
+            </div>
+            <input id="toggleAutoSwitch" type="checkbox" class="switch-input" checked />
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </section>
+
+        <!-- Runtime Settings Card -->
+        <section class="card glass-panel">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Cấu hình tốc độ &amp; chống block</h2>
+            </div>
+            <button id="btnSaveSettings" class="btn btn-sm btn-secondary btn-3d" type="button">Áp dụng</button>
+          </div>
+          <div class="settings-grid">
+            <div class="field">
+              <label for="inpDelay">Delay giữa job (giây)</label>
+              <input id="inpDelay" type="number" min="1" max="300" value="15" />
+            </div>
+            <div class="field">
+              <label for="inpRunPerAcc">Đổi nick sau (job)</label>
+              <input id="inpRunPerAcc" type="number" min="1" max="500" value="10" />
+            </div>
+            <div class="field">
+              <label for="inpBreakLimit">Lỗi liên tiếp đổi nick</label>
+              <input id="inpBreakLimit" type="number" min="1" max="50" value="3" />
+            </div>
+          </div>
+        </section>
+
+        <!-- Account & Resource Manager Tabs -->
+        <section class="card glass-panel">
+          <div class="tabs" role="tablist" aria-label="Quản lý tài khoản">
+            <button class="tab-btn active" role="tab" aria-selected="true" data-tab="ttc" type="button">Tài khoản TTC</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="cookies" type="button">
+              Cookie FB <span id="tabCookieCount" class="tab-badge">0</span>
+            </button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="proxies" type="button">
+              Proxy <span id="tabProxyCount" class="tab-badge">0</span>
+            </button>
+          </div>
+
+          <!-- Tab: TTC -->
+          <div id="tab-ttc" class="tab-panel active">
+            <div id="savedTtcList" class="item-list"></div>
+            <div class="divider"></div>
+            <div class="field">
+              <label for="inpTtcToken">Thêm Access_token TTC mới</label>
+              <div class="input-row">
+                <input id="inpTtcToken" type="password" placeholder="Dán Access_token TuongTacCheo..." autocomplete="off" />
+                <button id="btnLoginTtc" class="btn btn-sm btn-primary btn-3d" type="button">Đăng nhập</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab: Cookies -->
+          <div id="tab-cookies" class="tab-panel">
+            <div class="quick-bar">
+              <button id="btnLoadCookieFile" class="btn btn-sm btn-primary btn-3d" type="button">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
+                <span>Nạp từ cookie_fb.txt</span>
+              </button>
+              <button id="btnToggleCookieInput" class="btn btn-sm btn-secondary" type="button">Dán Cookie tay</button>
+            </div>
+
+            <div id="cookiePasteBox" class="paste-box hidden">
+              <textarea id="txtCookies" rows="4" placeholder="Dán mỗi dòng 1 Cookie Facebook (phải có c_user= và xs=)..."></textarea>
+              <div class="paste-actions">
+                <label class="inline-check"><input id="chkSaveCookieFile" type="checkbox" checked /> Lưu vào cookie_fb.txt</label>
+                <button id="btnCheckCookies" class="btn btn-sm btn-primary btn-3d" type="button">Kiểm tra &amp; Nạp</button>
+              </div>
+            </div>
+
+            <div id="fbList" class="item-list">
+              <div class="empty-hint">Chưa nạp Cookie Facebook. Bấm "Nạp từ cookie_fb.txt" để kiểm tra nhanh.</div>
+            </div>
+          </div>
+
+          <!-- Tab: Proxies -->
+          <div id="tab-proxies" class="tab-panel">
+            <div class="quick-bar">
+              <button id="btnLoadProxyFile" class="btn btn-sm btn-secondary" type="button">Lọc từ proxy.txt</button>
+              <span id="proxyStatsText" class="muted-small">Chưa dùng Proxy</span>
+            </div>
+            <div class="paste-box">
+              <textarea id="txtProxies" rows="3" placeholder="IP:Port hoặc IP:Port:User:Pass (mỗi dòng 1 proxy)..."></textarea>
+              <div class="paste-actions">
+                <label class="inline-check"><input id="chkSaveProxyFile" type="checkbox" checked /> Lưu vào proxy.txt</label>
+                <button id="btnCheckProxies" class="btn btn-sm btn-primary btn-3d" type="button">Kiểm tra Live/Die</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Right Live Feed Column -->
+      <section class="card glass-panel feed-card">
+        <div class="feed-header">
+          <div>
+            <h2 class="card-title">Nhật ký nhiệm vụ Realtime</h2>
+            <p class="card-desc">Truyền tức thì qua SSE · Tự động hiện mã lỗi thật từ Facebook / TTC</p>
+          </div>
+          <div class="feed-tools">
+            <div class="filter-pills" role="group" aria-label="Lọc nhật ký">
+              <button class="filter-btn active" data-filter="all" type="button">Tất cả</button>
+              <button class="filter-btn" data-filter="success" type="button">Thành công</button>
+              <button class="filter-btn" data-filter="error" type="button">Thất bại</button>
+              <button class="filter-btn" data-filter="system" type="button">Hệ thống</button>
+            </div>
+            <input id="inpLogSearch" class="search-input" type="search" placeholder="Tìm ID / loại..." />
+            <button id="btnClearLogs" class="btn btn-sm btn-secondary" type="button">Xóa log</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="log-table">
+            <thead>
+              <tr>
+                <th class="col-stt">#</th>
+                <th class="col-time">Giờ</th>
+                <th class="col-nick">Nick FB</th>
+                <th class="col-type">Loại</th>
+                <th class="col-id">ID Bài/Post</th>
+                <th class="col-status">Trạng thái</th>
+                <th class="col-xu">Xu cộng</th>
+                <th class="col-detail">Chi tiết</th>
+              </tr>
+            </thead>
+            <tbody id="logTableBody">
+              <tr class="empty-row">
+                <td colspan="8">Chưa có nhật ký nào. Đăng nhập TTC, nạp Cookie FB và bấm <strong>Bắt đầu</strong>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastStack" class="toast-stack" aria-live="assertive"></div>
+
+  <script src="/static/fx3d.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
